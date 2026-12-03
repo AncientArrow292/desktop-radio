@@ -10,12 +10,14 @@ internal sealed class RadioSession(RadioSelectionState selection)
     private readonly SemaphoreSlim _playbackLock = new(1);
     private readonly Dictionary<string, (SpotifyTrack[] Tracks, int Position)> _bookmarks = new();
     private CancellationTokenSource? _pendingTune;
+    private CancellationTokenSource? _pendingMonitor;
     private (string Id, bool IsLocalDesktop)? _lastDevice;
-    private (string StationId, string DeviceId, SpotifyTrack[] Tracks)? _playing;
+    private StationPlayback? _playing;
 
     public RadioSelectionState Selection { get; } = selection;
     public string Status { get; private set; } = "Radio off";
     public RadioTrack? Track { get; private set; }
+    public int PollIntervalMs { get; private set; } = SpotifyQueueBoundary.DefaultPollMs;
     public event Action? Changed;
 
     public Task MoveAsync(int delta)
@@ -39,28 +41,72 @@ internal sealed class RadioSession(RadioSelectionState selection)
 
     public async Task RefreshTrackAsync()
     {
-        if (_playing is not { } playing || !await _playbackLock.WaitAsync(0))
+        if (_playing is not { } playing || !Selection.IsRadioOn || !await _playbackLock.WaitAsync(0))
         {
             return;
         }
 
+        using var monitor = new CancellationTokenSource();
+        _pendingMonitor = monitor;
         try
         {
-            var sample = await SpotifyApiPlayback.GetPlaybackAsync(CancellationToken.None);
-            var track = playing.Tracks.FirstOrDefault(item => item.Uri == sample.TrackUri);
-            if (sample.DeviceId == playing.DeviceId && sample.IsPlaying && track is not null && Track != track.Track)
+            var sample = await SpotifyApiPlayback.GetPlaybackAsync(monitor.Token);
+            monitor.Token.ThrowIfCancellationRequested();
+            if (sample.DeviceId is not null && sample.DeviceId != playing.DeviceId)
             {
-                Track = track.Track;
+                _playing = null;
+                _lastDevice = null;
+                Track = null;
+                Status = "Spotify switched devices";
+                Selection.Restore(Selection.SelectedIndex, false);
                 Changed?.Invoke();
+                return;
             }
+
+            var now = DateTimeOffset.UtcNow;
+            var last = playing.Tracks[^1];
+            var track = playing.Tracks.FirstOrDefault(item => item.Uri == sample.TrackUri);
+            if (playing.Boundary.ReachedEnd(track, last, sample.ProgressMs, sample.IsPlaying, now))
+            {
+                var next = playing.NextBatch
+                    ?? await SpotifyApiPlayback.PrepareNextBatchAsync(playing.Station, last, monitor.Token);
+                await SpotifyApiPlayback.PlayNextBatchAsync(playing.DeviceId, next, monitor.Token);
+                playing.BeginBatch(next, positionMs: 0, DateTimeOffset.UtcNow);
+                PollIntervalMs = playing.Boundary.InitialPollMs(DateTimeOffset.UtcNow);
+                Track = next[0].Track;
+                Status = "Radio on";
+                Changed?.Invoke();
+                return;
+            }
+
+            PollIntervalMs = playing.Boundary.Observe(track, playing.Tracks, sample.ProgressMs, sample.IsPlaying, now);
+            if (track is not null && sample.IsPlaying)
+            {
+                if (Track != track.Track)
+                {
+                    Track = track.Track;
+                    Changed?.Invoke();
+                }
+
+                if (track == last && playing.NextBatch is null)
+                {
+                    playing.NextBatch = await SpotifyApiPlayback.PrepareNextBatchAsync(playing.Station, last, monitor.Token);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (monitor.IsCancellationRequested)
+        {
+            // Power or station selection changed while polling.
         }
         catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or
             System.Runtime.Serialization.SerializationException or OperationCanceledException)
         {
+            PollIntervalMs = 15000;
             Debug.WriteLine(ex.Message);
         }
         finally
         {
+            _pendingMonitor = null;
             _playbackLock.Release();
         }
     }
@@ -68,6 +114,7 @@ internal sealed class RadioSession(RadioSelectionState selection)
     private async Task ApplyAsync()
     {
         _pendingTune?.Cancel();
+        _pendingMonitor?.Cancel();
         using var tune = new CancellationTokenSource();
         _pendingTune = tune;
         var station = Selection.SelectedStation;
@@ -109,7 +156,10 @@ internal sealed class RadioSession(RadioSelectionState selection)
                 station, null, canResume ? bookmark.Tracks : null, canResume ? bookmark.Position : null,
                 _lastDevice, Task.CompletedTask, tune.Token);
 
-            _playing = (station.Id, playback.DeviceId, playback.Tracks);
+            _playing = new StationPlayback(station, playback.DeviceId, playback.Tracks);
+            var now = DateTimeOffset.UtcNow;
+            _playing.Boundary.StartBatch(playback.Tracks, playback.PositionMs, now);
+            PollIntervalMs = _playing.Boundary.InitialPollMs(now);
             _lastDevice = (playback.DeviceId, playback.IsLocalDesktop);
             _bookmarks.Remove(station.Id);
             if (!tune.IsCancellationRequested)
@@ -141,7 +191,7 @@ internal sealed class RadioSession(RadioSelectionState selection)
         }
     }
 
-    private async Task PauseAsync((string StationId, string DeviceId, SpotifyTrack[] Tracks) playback, bool remember)
+    private async Task PauseAsync(StationPlayback playback, bool remember)
     {
         if (remember)
         {
@@ -151,7 +201,7 @@ internal sealed class RadioSession(RadioSelectionState selection)
                 var index = Array.FindIndex(playback.Tracks, track => track.Uri == sample.TrackUri);
                 if (sample.DeviceId == playback.DeviceId && sample.ProgressMs is int progress && index >= 0)
                 {
-                    _bookmarks[playback.StationId] = (playback.Tracks[index..], progress);
+                    _bookmarks[playback.Station.Id] = (playback.Tracks[index..], progress);
                 }
             }
             catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or
@@ -163,5 +213,22 @@ internal sealed class RadioSession(RadioSelectionState selection)
 
         await SpotifyApiPlayback.PauseAsync(playback.DeviceId);
         _playing = null;
+        PollIntervalMs = SpotifyQueueBoundary.DefaultPollMs;
+    }
+
+    private sealed class StationPlayback(RadioStation station, string deviceId, SpotifyTrack[] tracks)
+    {
+        public RadioStation Station { get; } = station;
+        public string DeviceId { get; } = deviceId;
+        public SpotifyTrack[] Tracks { get; private set; } = tracks;
+        public SpotifyTrack[]? NextBatch { get; set; }
+        public SpotifyQueueBoundary Boundary { get; } = new();
+
+        public void BeginBatch(SpotifyTrack[] next, int positionMs, DateTimeOffset now)
+        {
+            Tracks = next;
+            NextBatch = null;
+            Boundary.StartBatch(next, positionMs, now);
+        }
     }
 }

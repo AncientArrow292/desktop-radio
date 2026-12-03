@@ -67,14 +67,28 @@ internal sealed class App : Application
                 selector.AllowClose = true;
                 desktop.Shutdown();
             }));
+            var trackTimer = new DispatcherTimer();
+            void UpdatePollInterval()
+            {
+                var interval = TimeSpan.FromMilliseconds(radio.PollIntervalMs);
+                if (trackTimer.Interval != interval)
+                {
+                    trackTimer.Interval = interval;
+                }
+            }
+
             radio.Changed += () =>
             {
                 status.Header = radio.Status;
                 power.Header = radio.Selection.IsRadioOn ? "Turn radio off" : "Turn radio on";
+                UpdatePollInterval();
             };
-
-            var trackTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
-            trackTimer.Tick += async (_, _) => await radio.RefreshTrackAsync();
+            trackTimer.Tick += async (_, _) =>
+            {
+                await radio.RefreshTrackAsync();
+                UpdatePollInterval();
+            };
+            UpdatePollInterval();
             trackTimer.Start();
             desktop.Exit += (_, _) => trackTimer.Stop();
             desktop.Startup += (_, _) => selector.ShowSelector();

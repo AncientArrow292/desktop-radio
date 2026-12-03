@@ -13,7 +13,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ROOT / "src" / "GtaRadio.Mac" / "GtaRadio.Mac.csproj"
 EXECUTABLE = "GtaRadio.Mac"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 MACH_O_CPU = {"osx-arm64": 0x0100000C, "osx-x64": 0x01000007}
 
 

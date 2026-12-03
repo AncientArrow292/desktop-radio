@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -32,6 +33,7 @@ internal static partial class SpotifyApiPlayback
     };
     private static readonly SemaphoreSlim TokenLock = new(1);
     private static readonly Random Random = new();
+    private static ConcurrentDictionary<RadioTrack, SpotifyTrack> _trackMatches = new();
 
     public static async Task<(string DeviceId, bool IsLocalDesktop, SpotifyTrack[] Tracks, int PositionMs, long SampledAt)> PlayStationAsync(
         RadioStation station, string? previousTrackUri, SpotifyTrack[]? preparedTracks, int? resumePositionMs,
@@ -63,15 +65,16 @@ internal static partial class SpotifyApiPlayback
         cancellationToken.ThrowIfCancellationRequested();
         var startedDesktop = SpotifyDesktopStartup.TryStartIfClosed();
         var tracks = preparedTracks
-            ?? await ResolveStationBatchAsync(accessToken, station, previousTrackUri, cancellationToken).ConfigureAwait(false);
+            ?? await ResolveStationBatchAsync(accessToken, station, previousTrackUri, null, cancellationToken).ConfigureAwait(false);
         return (accessToken, startedDesktop, tracks);
     }
 
     public static async Task<SpotifyTrack[]> PrepareNextBatchAsync(
-        RadioStation station, string? previousTrackUri, CancellationToken cancellationToken)
+        RadioStation station, SpotifyTrack? previousTrack, CancellationToken cancellationToken)
     {
         var accessToken = await GetAccessTokenAsync().ConfigureAwait(false);
-        return await ResolveStationBatchAsync(accessToken, station, previousTrackUri, cancellationToken).ConfigureAwait(false);
+        return await ResolveStationBatchAsync(accessToken, station, previousTrack?.Uri, previousTrack?.CatalogTrack, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public static async Task PlayNextBatchAsync(
@@ -115,17 +118,9 @@ internal static partial class SpotifyApiPlayback
     }
 
     private static async Task<SpotifyTrack[]> ResolveStationBatchAsync(
-        string accessToken, RadioStation station, string? previousTrackUri, CancellationToken cancellationToken)
+        string accessToken, RadioStation station, string? previousTrackUri, RadioTrack? after, CancellationToken cancellationToken)
     {
-        var candidates = station.TrackList.Distinct().ToArray();
-        lock (Random)
-        {
-            for (var index = candidates.Length - 1; index > 0; index--)
-            {
-                var other = Random.Next(index + 1);
-                (candidates[index], candidates[other]) = (candidates[other], candidates[index]);
-            }
-        }
+        var candidates = OrderStationTracks(station.TrackList, after);
 
         var tracks = new List<SpotifyTrack>(TracksPerBatch);
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -165,6 +160,30 @@ internal static partial class SpotifyApiPlayback
         }
 
         throw new InvalidOperationException($"Spotify didn't find a playable match for {station.DisplayName}. Try tuning again.");
+    }
+
+    private static RadioTrack[] OrderStationTracks(IReadOnlyList<RadioTrack> tracks, RadioTrack? after)
+    {
+        var catalog = tracks.Distinct().ToArray();
+        if (catalog.Length == 0)
+        {
+            return catalog;
+        }
+
+        int start;
+        if (after is null)
+        {
+            lock (Random)
+            {
+                start = Random.Next(catalog.Length);
+            }
+        }
+        else
+        {
+            start = (Array.IndexOf(catalog, after) + 1) % catalog.Length;
+        }
+
+        return catalog.Skip(start).Concat(catalog.Take(start)).ToArray();
     }
 
     private static async Task<bool> StartTrackAsync(string accessToken, string deviceId, string body, CancellationToken cancellationToken)
@@ -450,6 +469,7 @@ internal static partial class SpotifyApiPlayback
         Directory.CreateDirectory(SettingsDirectory);
         File.WriteAllText(SettingsPath, Serialize(new SpotifyConfig { ClientId = settings.ClientId }));
         SaveToken(token);
+        _trackMatches = new();
     }
 
     private static partial string GetSettingsDirectory();
@@ -458,6 +478,13 @@ internal static partial class SpotifyApiPlayback
 
     private static async Task<SpotifyTrack?> SearchTrackAsync(string accessToken, RadioTrack track, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        var matches = _trackMatches;
+        if (matches.TryGetValue(track, out var existing))
+        {
+            return existing;
+        }
+
         var primaryArtist = Regex.Split(track.Artist.Trim(), @"\s+(?:feat\.?|ft\.?|featuring)\s+|,\s+", RegexOptions.IgnoreCase)[0];
         var query = $"{track.Title} {primaryArtist}".Trim();
         var url = "https://api.spotify.com/v1/search?q=" + Uri.EscapeDataString(query) + "&type=track&limit=5";
@@ -484,8 +511,10 @@ internal static partial class SpotifyApiPlayback
         }
 
         var artists = string.Join(", ", item.Artists?.Select(artist => artist.Name) ?? Enumerable.Empty<string?>());
-        return new SpotifyTrack(item.Uri, item.DurationMs,
-            new RadioTrack(string.IsNullOrWhiteSpace(artists) ? track.Artist : artists, item.Name ?? track.Title));
+        var match = new SpotifyTrack(item.Uri, item.DurationMs,
+            new RadioTrack(string.IsNullOrWhiteSpace(artists) ? track.Artist : artists, item.Name ?? track.Title), track);
+        matches.TryAdd(track, match);
+        return match;
     }
 
     private static string NormalizeSearchTitle(string title)
@@ -741,16 +770,18 @@ internal static partial class SpotifyApiPlayback
 
     internal sealed class SpotifyTrack
     {
-        public SpotifyTrack(string uri, int durationMs, RadioTrack track)
+        public SpotifyTrack(string uri, int durationMs, RadioTrack track, RadioTrack catalogTrack)
         {
             Uri = uri;
             DurationMs = durationMs;
             Track = track;
+            CatalogTrack = catalogTrack;
         }
 
         public string Uri { get; }
         public int DurationMs { get; }
         public RadioTrack Track { get; }
+        public RadioTrack CatalogTrack { get; }
     }
 
     [DataContract]
