@@ -101,7 +101,16 @@ internal sealed class RadioSession(RadioSelectionState selection)
         catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or
             System.Runtime.Serialization.SerializationException or OperationCanceledException)
         {
-            PollIntervalMs = 15000;
+            if (ex is SpotifyRateLimitException limit)
+            {
+                PollIntervalMs = limit.RetryDelayMs;
+                Status = limit.Message;
+                Changed?.Invoke();
+            }
+            else
+            {
+                PollIntervalMs = 15000;
+            }
             Debug.WriteLine(ex.Message);
         }
         finally

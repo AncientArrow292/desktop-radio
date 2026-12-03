@@ -33,6 +33,8 @@ internal static partial class SpotifyApiPlayback
     };
     private static readonly SemaphoreSlim TokenLock = new(1);
     private static readonly Random Random = new();
+    private static readonly object RateLimitGate = new();
+    private static DateTimeOffset _rateLimitUntil;
     private static ConcurrentDictionary<RadioTrack, SpotifyTrack> _trackMatches = new();
 
     public static async Task<(string DeviceId, bool IsLocalDesktop, SpotifyTrack[] Tracks, int PositionMs, long SampledAt)> PlayStationAsync(
@@ -192,7 +194,7 @@ internal static partial class SpotifyApiPlayback
         request.Content = new StringContent(body, Encoding.UTF8, "application/json");
         cancellationToken.ThrowIfCancellationRequested();
         // Once play is sent, the caller needs the result so it can pause this device if turned off.
-        using var response = await Http.SendAsync(request).ConfigureAwait(false);
+        using var response = await SendPlayerRequestAsync(request).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             return false;
@@ -228,7 +230,7 @@ internal static partial class SpotifyApiPlayback
             var seekPosition = positionMs.ToString(CultureInfo.InvariantCulture);
             using var seek = PlayerRequest(HttpMethod.Put, $"/seek?position_ms={seekPosition}", accessToken, deviceId);
             // Finish a sent seek before the next tune can start a different track.
-            using var seekResponse = await Http.SendAsync(seek).ConfigureAwait(false);
+            using var seekResponse = await SendPlayerRequestAsync(seek).ConfigureAwait(false);
             if (seekResponse.IsSuccessStatusCode)
             {
                 position = (positionMs, Stopwatch.GetTimestamp());
@@ -245,7 +247,7 @@ internal static partial class SpotifyApiPlayback
     private static async Task<SpotifyPlaybackState?> GetPlaybackStateAsync(string accessToken, CancellationToken cancellationToken)
     {
         using var request = PlayerRequest(HttpMethod.Get, "", accessToken);
-        using var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await SendPlayerRequestAsync(request, cancellationToken).ConfigureAwait(false);
         CheckApiResponse(response);
         return response.StatusCode == HttpStatusCode.NoContent
             ? null
@@ -298,7 +300,7 @@ internal static partial class SpotifyApiPlayback
     private static async Task PauseAsync(string accessToken, string? deviceId)
     {
         using var request = PlayerRequest(HttpMethod.Put, "/pause", accessToken, deviceId);
-        using var response = await Http.SendAsync(request).ConfigureAwait(false);
+        using var response = await SendPlayerRequestAsync(request).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             return;
@@ -389,7 +391,7 @@ internal static partial class SpotifyApiPlayback
     private static async Task<SpotifyDevice?> FindPlaybackDeviceAsync(string accessToken, bool allowActiveDevice, CancellationToken cancellationToken)
     {
         using var request = PlayerRequest(HttpMethod.Get, "/devices", accessToken);
-        using var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await SendPlayerRequestAsync(request, cancellationToken).ConfigureAwait(false);
         CheckApiResponse(response);
         var result = Deserialize<SpotifyDeviceList>(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
         var devices = (result.Devices ?? new List<SpotifyDevice>())
@@ -416,6 +418,41 @@ internal static partial class SpotifyApiPlayback
         return request;
     }
 
+    private static async Task<HttpResponseMessage> SendPlayerRequestAsync(HttpRequestMessage request,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (RateLimitGate)
+        {
+            var remaining = _rateLimitUntil - DateTimeOffset.UtcNow;
+            if (remaining > TimeSpan.Zero)
+            {
+                throw new SpotifyRateLimitException(remaining);
+            }
+        }
+
+        var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        if ((int)response.StatusCode != 429)
+        {
+            return response;
+        }
+
+        using (response)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var retry = response.Headers.RetryAfter;
+            var retryAt = retry?.Date ?? now + (retry?.Delta ?? TimeSpan.FromSeconds(15));
+            lock (RateLimitGate)
+            {
+                if (retryAt > _rateLimitUntil)
+                {
+                    _rateLimitUntil = retryAt;
+                }
+                throw new SpotifyRateLimitException(_rateLimitUntil - now);
+            }
+        }
+    }
+
     private static void CheckApiResponse(HttpResponseMessage response)
     {
         if (response.IsSuccessStatusCode)
@@ -428,7 +465,6 @@ internal static partial class SpotifyApiPlayback
             HttpStatusCode.Unauthorized => "Reconnect Spotify from the tray.",
             HttpStatusCode.Forbidden => "Check Spotify Premium and the developer app's user access.",
             HttpStatusCode.NotFound => "Activate a Spotify device and try again.",
-            (HttpStatusCode)429 => "Spotify is limiting requests. Try again shortly.",
             _ => $"Spotify returned HTTP {(int)response.StatusCode}."
         });
     }
@@ -492,7 +528,7 @@ internal static partial class SpotifyApiPlayback
         cancellationToken.ThrowIfCancellationRequested();
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        using var response = await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await SendPlayerRequestAsync(request, cancellationToken).ConfigureAwait(false);
         CheckApiResponse(response);
 
         var root = Deserialize<SpotifySearchResponse>(await response.Content.ReadAsStringAsync().ConfigureAwait(true));
