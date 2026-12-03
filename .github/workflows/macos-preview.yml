@@ -1,0 +1,35 @@
+name: macOS preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.runtime }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            runtime: osx-arm64
+          - runner: macos-15-intel
+            runtime: osx-x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and verify app bundle
+        run: python packaging/macos/build.py "${{ matrix.runtime }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-radio-${{ matrix.runtime }}
+          path: artifacts/macos/*/*.zip
+          if-no-files-found: error

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
+    <ProjectReference Include="..\GtaRadio.Core\GtaRadio.Core.csproj" />
+    <Compile Include="..\Shared\SpotifyApiPlayback.cs" Link="Shared\SpotifyApiPlayback.cs" />
+    <AvaloniaResource Include="Assets\Radio.png" />
+    <None Include="..\GtaRadio.Core\data\radio-manifest.json" Link="data\radio-manifest.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
