@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Desktop Radio"
+           Manufacturer="Desktop Radio"
+           Version="$(var.ReleaseVersion)"
+           UpgradeCode="2601EEC3-3FA0-4D2F-B619-C34CBE1A5ECB"
+           Scope="perUser">
+    <MajorUpgrade
+                  DowngradeErrorMessage="A newer version of Desktop Radio is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="DesktopRadioApp">
+        <Component Id="RadioFiles" Bitness="always32" Guid="3A5CBEDD-2758-44BB-B0DC-6A344BB7F066">
+          <File Id="RadioExecutable" Source="GtaRadio.Windows.exe" />
+          <File Source="GtaRadio.Windows.exe.config" />
+          <File Source="GtaRadio.Core.dll" />
+          <File Source="OFL-Barlow.txt" />
+          <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\DesktopRadio\Installer"
+                         Name="Application" Value="1" Type="integer" KeyPath="yes" />
+        </Component>
+        <Component Id="PrivacyPolicy" Guid="3837781C-C925-4D71-BC29-C451FFCB82B6">
+          <File Source="PRIVACY.txt" KeyPath="yes" />
+        </Component>
+        <Directory Id="StationDataFolder" Name="data">
+          <Component Id="StationData" Bitness="always32" Guid="0AED97D0-56CE-496E-AB66-98786C696886">
+            <File Source="radio-manifest.json" />
+            <RemoveFolder Id="RemoveStationDataFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\DesktopRadio\Installer"
+                           Name="Catalog" Value="1" Type="integer" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="RadioShortcut" Bitness="always32">
+        <Shortcut Id="StartDesktopRadio" Name="Desktop Radio"
+                  Target="[INSTALLFOLDER]GtaRadio.Windows.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\DesktopRadio\Installer"
+                       Name="Shortcut" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="DesktopRadio" Title="Desktop Radio" Level="1">
+      <ComponentRef Id="RadioFiles" />
+      <ComponentRef Id="PrivacyPolicy" />
+      <ComponentRef Id="StationData" />
+      <ComponentRef Id="RadioShortcut" />
+    </Feature>
+  </Package>
+</Wix>
+
+

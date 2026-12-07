@@ -5,7 +5,7 @@ namespace GtaRadio.Core;
 
 public sealed class RadioSelectionState
 {
-    private readonly IReadOnlyList<RadioStation> _stations;
+    private IReadOnlyList<RadioStation> _stations;
 
     public RadioSelectionState(IReadOnlyList<RadioStation>? stations = null)
     {
@@ -16,6 +16,28 @@ public sealed class RadioSelectionState
     public bool IsRadioOn { get; private set; }
     public RadioStation SelectedStation => _stations[SelectedIndex];
     public IReadOnlyList<RadioStation> Stations => _stations;
+
+    public void ReplaceStations(IReadOnlyList<RadioStation> stations)
+    {
+        if (stations.Count == 0) return;
+        var id = SelectedStation.Id;
+        _stations = stations;
+        Select(id);
+    }
+
+    public bool Select(string id)
+    {
+        for (var index = 0; index < _stations.Count; index++)
+        {
+            if (_stations[index].Id == id)
+            {
+                SelectedIndex = index;
+                return true;
+            }
+        }
+        SelectedIndex = Math.Min(SelectedIndex, _stations.Count - 1);
+        return false;
+    }
 
     public void Move(int delta)
     {
@@ -48,3 +70,4 @@ public sealed class RadioSelectionState
         IsRadioOn = isRadioOn;
     }
 }
+

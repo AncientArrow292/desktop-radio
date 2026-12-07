@@ -1,0 +1,27 @@
+Desktop Radio Privacy Policy
+
+Desktop Radio uses the Spotify Developer app and Spotify Premium account you
+connect. You sign in on Spotify's website. Desktop Radio stores your Client ID,
+Spotify authorization tokens, and chosen playback device in local app storage.
+These settings support sign-in, track search, availability checks, and playback
+control on your Spotify device.
+
+The app sends authorization and playback requests to Spotify. It sends song
+and artist names from the station you select to Spotify to find playable matches.
+Spotify handles playback and applies its own privacy policy.
+https://www.spotify.com/legal/privacy-policy/
+
+Listening history starts off. If you enable Recently heard, the app stores up to
+30 track titles, artist names, and Spotify track identifiers on your device.
+Turning off history clears that list. Under Spotify settings, Disconnect Spotify
+clears the local authorization, saved device, and history, and turns history off.
+You can also remove the app's access from the Apps page for your Spotify account.
+https://www.spotify.com/account/apps/
+
+Station presets and custom station lists stay in local app storage. Exporting
+custom stations creates a file with station names, artist names, and song titles.
+Desktop Radio does not operate a server for account details or listening history.
+
+For privacy questions, contact the project maintainer through the Desktop Radio
+repository. Keep account credentials, tokens, and history out of public issues.
+https://github.com/AncientArrow292/desktop-radio

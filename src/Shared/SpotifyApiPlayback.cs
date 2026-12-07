@@ -43,13 +43,13 @@ internal static partial class SpotifyApiPlayback
     {
         var preparation = PrepareTuneAsync(station, previousTrackUri, preparedTracks, cancellationToken);
         await Task.WhenAll(preparation, readyToStart).ConfigureAwait(false);
-        var (accessToken, startedDesktop, tracks) = await preparation.ConfigureAwait(false);
+        var (accessToken, startedDesktop, preferredDevice, tracks) = await preparation.ConfigureAwait(false);
         var first = tracks[0];
         var startPosition = resumePositionMs ?? ChooseStartPosition(first.DurationMs);
         var body = CreatePlayRequest(tracks, startPosition);
 
         var (deviceId, isLocalDesktop) = await StartOnPlaybackDeviceAsync(
-            accessToken, body, startedDesktop, previousDevice, cancellationToken).ConfigureAwait(false);
+            accessToken, body, startedDesktop, preferredDevice, previousDevice, cancellationToken).ConfigureAwait(false);
         var (positionMs, sampledAt) = await VerifyStartPositionAsync(
             accessToken, deviceId, first.Uri, startPosition, cancellationToken).ConfigureAwait(false);
         if (isLocalDesktop)
@@ -60,15 +60,16 @@ internal static partial class SpotifyApiPlayback
         return (deviceId, isLocalDesktop, tracks, positionMs, sampledAt);
     }
 
-    private static async Task<(string AccessToken, bool StartedDesktop, SpotifyTrack[] Tracks)> PrepareTuneAsync(
+    private static async Task<(string AccessToken, bool StartedDesktop, string? PreferredDevice, SpotifyTrack[] Tracks)> PrepareTuneAsync(
         RadioStation station, string? previousTrackUri, SpotifyTrack[]? preparedTracks, CancellationToken cancellationToken)
     {
         var accessToken = await GetAccessTokenAsync().ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        var startedDesktop = SpotifyDesktopStartup.TryStartIfClosed();
+        var preferredDevice = LoadSettings()?.DeviceId;
+        var startedDesktop = preferredDevice is null && SpotifyDesktopStartup.TryStartIfClosed();
         var tracks = preparedTracks
             ?? await ResolveStationBatchAsync(accessToken, station, previousTrackUri, null, cancellationToken).ConfigureAwait(false);
-        return (accessToken, startedDesktop, tracks);
+        return (accessToken, startedDesktop, preferredDevice, tracks);
     }
 
     public static async Task<SpotifyTrack[]> PrepareNextBatchAsync(
@@ -86,7 +87,7 @@ internal static partial class SpotifyApiPlayback
         var body = CreatePlayRequest(tracks, 0);
         if (!await StartTrackAsync(accessToken, deviceId, body, cancellationToken).ConfigureAwait(false))
         {
-            throw new InvalidOperationException("Spotify did not accept the next set of tracks.");
+            throw new SpotifyDeviceUnavailableException();
         }
     }
 
@@ -260,34 +261,20 @@ internal static partial class SpotifyApiPlayback
         await PauseAsync(accessToken, deviceId).ConfigureAwait(false);
     }
 
-    public static async Task PauseAndConfirmAsync(string deviceId)
+    public static async Task PauseOwnedPlaybackAsync(string deviceId, IReadOnlyList<SpotifyTrack> queue)
     {
         var accessToken = await GetAccessTokenAsync().ConfigureAwait(false);
-        await PauseAndConfirmAsync(accessToken, deviceId).ConfigureAwait(false);
-    }
-
-    public static async Task PauseActivePlaybackAndConfirmAsync()
-    {
-        if (LoadSettings() is null || LoadToken() is null)
+        var playback = await GetPlaybackStateAsync(accessToken, CancellationToken.None).ConfigureAwait(false);
+        if (!OwnsPlayback(playback, deviceId, queue))
         {
             return;
         }
 
-        var accessToken = await GetAccessTokenAsync().ConfigureAwait(false);
-        var playback = await GetPlaybackStateAsync(accessToken, CancellationToken.None).ConfigureAwait(false);
-        if (playback?.IsPlaying == true)
-        {
-            await PauseAndConfirmAsync(accessToken, null).ConfigureAwait(false);
-        }
-    }
-
-    private static async Task PauseAndConfirmAsync(string accessToken, string? deviceId)
-    {
         await PauseAsync(accessToken, deviceId).ConfigureAwait(false);
         for (var attempt = 0; attempt < 6; attempt++)
         {
-            var playback = await GetPlaybackStateAsync(accessToken, CancellationToken.None).ConfigureAwait(false);
-            if (playback?.IsPlaying != true || (deviceId is not null && playback.Device?.Id != deviceId))
+            playback = await GetPlaybackStateAsync(accessToken, CancellationToken.None).ConfigureAwait(false);
+            if (!OwnsPlayback(playback, deviceId, queue))
             {
                 return;
             }
@@ -296,6 +283,10 @@ internal static partial class SpotifyApiPlayback
 
         throw new InvalidOperationException("Spotify still reports active playback.");
     }
+
+    private static bool OwnsPlayback(SpotifyPlaybackState? playback, string deviceId, IReadOnlyList<SpotifyTrack> queue) =>
+        playback?.IsPlaying == true && playback.Device?.Id == deviceId
+        && queue.Any(track => track.Uri == playback.Item?.Uri);
 
     private static async Task PauseAsync(string accessToken, string? deviceId)
     {
@@ -320,18 +311,28 @@ internal static partial class SpotifyApiPlayback
     }
 
     private static async Task<(string DeviceId, bool IsLocalDesktop)> StartOnPlaybackDeviceAsync(
-        string accessToken, string body, bool startedDesktop, (string Id, bool IsLocalDesktop)? previousDevice,
+        string accessToken, string body, bool startedDesktop, string? preferredDevice,
+        (string Id, bool IsLocalDesktop)? previousDevice,
         CancellationToken cancellationToken)
     {
+        if (preferredDevice is not null)
+        {
+            if (await StartTrackAsync(accessToken, preferredDevice, body, cancellationToken).ConfigureAwait(false))
+            {
+                return (preferredDevice, false);
+            }
+            throw new SpotifyDeviceUnavailableException();
+        }
+
         if (!startedDesktop)
         {
-            if (previousDevice is { } knownDevice
+            if (previousDevice is { IsLocalDesktop: true } knownDevice
                 && await StartTrackAsync(accessToken, knownDevice.Id, body, cancellationToken).ConfigureAwait(false))
             {
                 return knownDevice;
             }
 
-            var current = await FindPlaybackDeviceAsync(accessToken, allowActiveDevice: true, cancellationToken).ConfigureAwait(false);
+            var current = await FindPlaybackDeviceAsync(accessToken, cancellationToken).ConfigureAwait(false);
             if (current?.Id is string deviceId && await StartTrackAsync(accessToken, deviceId, body, cancellationToken).ConfigureAwait(false))
             {
                 return (deviceId, IsLocalDesktop(current));
@@ -366,7 +367,7 @@ internal static partial class SpotifyApiPlayback
                         windowHidden = SpotifyDesktopStartup.TryHideMinimizedWindow();
                     }
 
-                    var device = await FindPlaybackDeviceAsync(accessToken, allowActiveDevice: false, startup.Token).ConfigureAwait(false);
+                    var device = await FindPlaybackDeviceAsync(accessToken, startup.Token).ConfigureAwait(false);
                     if (device?.Id is string deviceId && await StartTrackAsync(accessToken, deviceId, body, startup.Token).ConfigureAwait(false))
                     {
                         return device;
@@ -388,17 +389,27 @@ internal static partial class SpotifyApiPlayback
         }
     }
 
-    private static async Task<SpotifyDevice?> FindPlaybackDeviceAsync(string accessToken, bool allowActiveDevice, CancellationToken cancellationToken)
+    private static async Task<SpotifyDevice?> FindPlaybackDeviceAsync(string accessToken, CancellationToken cancellationToken)
+    {
+        var devices = await GetDevicesAsync(accessToken, cancellationToken).ConfigureAwait(false);
+        return devices.FirstOrDefault(IsLocalDesktop);
+    }
+
+    internal static async Task<SpotifyDevice[]> GetDevicesAsync()
+    {
+        var accessToken = await GetAccessTokenAsync().ConfigureAwait(false);
+        return await GetDevicesAsync(accessToken, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static async Task<SpotifyDevice[]> GetDevicesAsync(string accessToken, CancellationToken cancellationToken)
     {
         using var request = PlayerRequest(HttpMethod.Get, "/devices", accessToken);
         using var response = await SendPlayerRequestAsync(request, cancellationToken).ConfigureAwait(false);
         CheckApiResponse(response);
         var result = Deserialize<SpotifyDeviceList>(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
-        var devices = (result.Devices ?? new List<SpotifyDevice>())
+        return (result.Devices ?? new List<SpotifyDevice>())
             .Where(device => !device.IsRestricted && !string.IsNullOrWhiteSpace(device.Id))
-            .ToList();
-        return (allowActiveDevice ? devices.FirstOrDefault(device => device.IsActive) : null)
-            ?? devices.FirstOrDefault(IsLocalDesktop);
+            .ToArray();
     }
 
     private static bool IsLocalDesktop(SpotifyDevice device) =>
@@ -439,6 +450,10 @@ internal static partial class SpotifyApiPlayback
 
         using (response)
         {
+            if (response.Content is { } content
+                && IsQuotaExceeded(await content.ReadAsStringAsync().ConfigureAwait(false)))
+                throw new SpotifyQuotaExceededException();
+
             var now = DateTimeOffset.UtcNow;
             var retry = response.Headers.RetryAfter;
             var retryAt = retry?.Date ?? now + (retry?.Delta ?? TimeSpan.FromSeconds(15));
@@ -451,6 +466,25 @@ internal static partial class SpotifyApiPlayback
                 throw new SpotifyRateLimitException(_rateLimitUntil - now);
             }
         }
+    }
+
+    private static bool IsQuotaExceeded(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return false;
+        try { return Deserialize<SpotifyErrorResponse>(body)?.Error?.Reason == "QUOTA_EXCEEDED"; }
+        catch (SerializationException) { return false; }
+    }
+
+    [DataContract]
+    private sealed class SpotifyErrorResponse
+    {
+        [DataMember(Name = "error")] public SpotifyError? Error { get; set; }
+    }
+
+    [DataContract]
+    private sealed class SpotifyError
+    {
+        [DataMember(Name = "reason")] public string? Reason { get; set; }
     }
 
     private static void CheckApiResponse(HttpResponseMessage response)
@@ -479,7 +513,7 @@ internal static partial class SpotifyApiPlayback
             if (settings is null || token is null || string.IsNullOrWhiteSpace(token.AccessToken)
                 || (token.ClientId is not null && !string.Equals(token.ClientId, settings.ClientId, StringComparison.Ordinal)))
             {
-                throw new InvalidOperationException("Choose Connect Spotify in the tray.");
+                throw new InvalidOperationException("Open Spotify settings from the radio menu and connect your account.");
             }
 
             if (token.ExpiresAtUnix <= DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60)
@@ -497,15 +531,66 @@ internal static partial class SpotifyApiPlayback
     }
 
     internal static string? SavedClientId => LoadSettings()?.ClientId;
+    internal static bool HasConnection => LoadToken() is { AccessToken.Length: > 0 } token
+        && LoadSettings() is { } settings
+        && (token.ClientId is null || string.Equals(token.ClientId, settings.ClientId, StringComparison.Ordinal));
+    internal static string? PreferredDeviceId => LoadSettings()?.DeviceId;
+    internal static string PreferredDeviceName => LoadSettings()?.DeviceName ?? "This computer";
 
-    internal static async Task ConnectClientAsync(string clientId)
+    internal static async Task ConnectClientAsync(string clientId, CancellationToken cancellationToken = default)
     {
         var settings = new SpotifySettings(clientId);
-        var token = await AuthorizeAsync(settings);
+        var token = await AuthorizeAsync(settings, cancellationToken).ConfigureAwait(false);
+        await TokenLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            WriteSettings(settings.ClientId, null);
+            SaveToken(token);
+            _trackMatches = new();
+        }
+        finally
+        {
+            TokenLock.Release();
+        }
+    }
+
+    internal static async Task SetDeviceAsync(SpotifyDevice? device)
+    {
+        await TokenLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var settings = LoadSettings() ?? throw new InvalidOperationException("Connect your Spotify account first.");
+            WriteSettings(settings.ClientId, device);
+        }
+        finally
+        {
+            TokenLock.Release();
+        }
+    }
+
+    internal static async Task DisconnectAsync()
+    {
+        await TokenLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            File.Delete(TokenPath);
+            File.Delete(SettingsPath);
+            _trackMatches = new();
+            lock (RateLimitGate) { _rateLimitUntil = default; }
+        }
+        finally
+        {
+            TokenLock.Release();
+        }
+    }
+
+    private static void WriteSettings(string clientId, SpotifyDevice? device)
+    {
         Directory.CreateDirectory(SettingsDirectory);
-        File.WriteAllText(SettingsPath, Serialize(new SpotifyConfig { ClientId = settings.ClientId }));
-        SaveToken(token);
-        _trackMatches = new();
+        File.WriteAllText(SettingsPath, Serialize(new SpotifyConfig
+        {
+            ClientId = clientId, DeviceId = device?.Id, DeviceName = device?.Name,
+        }));
     }
 
     private static partial string GetSettingsDirectory();
@@ -567,7 +652,7 @@ internal static partial class SpotifyApiPlayback
             .Select(char.ToLowerInvariant).ToArray());
     }
 
-    private static async Task<SpotifyToken> AuthorizeAsync(SpotifySettings settings)
+    private static async Task<SpotifyToken> AuthorizeAsync(SpotifySettings settings, CancellationToken cancellationToken)
     {
         using var listener = new HttpListener();
         try
@@ -594,18 +679,22 @@ internal static partial class SpotifyApiPlayback
             ["code_challenge"] = challenge
         }.Select(pair => Uri.EscapeDataString(pair.Key) + "=" + Uri.EscapeDataString(pair.Value)));
 
+        cancellationToken.ThrowIfCancellationRequested();
         Process.Start(new ProcessStartInfo { FileName = authorizationUrl, UseShellExecute = true });
-        var code = await WaitForAuthorizationCodeAsync(listener, state, Task.Delay(TimeSpan.FromMinutes(3)));
+        var code = await WaitForAuthorizationCodeAsync(listener, state, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         return await ExchangeCodeAsync(settings, code, verifier);
     }
 
-    private static async Task<string> WaitForAuthorizationCodeAsync(HttpListener listener, string state, Task deadline)
+    private static async Task<string> WaitForAuthorizationCodeAsync(HttpListener listener, string state, CancellationToken cancellationToken)
     {
+        var deadline = Task.Delay(TimeSpan.FromMinutes(3), cancellationToken);
         while (true)
         {
             var contextTask = listener.GetContextAsync();
             if (await Task.WhenAny(contextTask, deadline).ConfigureAwait(false) != contextTask)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 throw new InvalidOperationException("Spotify sign-in timed out. Start it again from the tray.");
             }
 
@@ -613,7 +702,7 @@ internal static partial class SpotifyApiPlayback
             var query = context.Request.QueryString;
             if (context.Request.HttpMethod != "GET" || !string.Equals(query["state"], state, StringComparison.Ordinal))
             {
-                RespondToBrowser(context.Response, 400, $"Start sign-in from Connect Spotify in the {GetDisplayName()} tray menu.");
+                RespondToBrowser(context.Response, 400, $"Start sign-in from Spotify settings in {GetDisplayName()}.");
                 continue;
             }
 
@@ -725,7 +814,7 @@ internal static partial class SpotifyApiPlayback
             }
 
             var clientId = values.ClientId!;
-            return new SpotifySettings(clientId.Trim());
+            return new SpotifySettings(clientId.Trim(), values.DeviceId, values.DeviceName);
         }
         catch (Exception)
         {
@@ -781,6 +870,7 @@ internal static partial class SpotifyApiPlayback
     }
 
     private static string SettingsDirectory => GetSettingsDirectory();
+    internal static string LocalDataDirectory => SettingsDirectory;
 
     private static string SettingsPath => Path.Combine(SettingsDirectory, "spotify.json");
     private static string TokenPath => Path.Combine(SettingsDirectory, "spotify-token.json");
@@ -800,8 +890,15 @@ internal static partial class SpotifyApiPlayback
 
     private sealed class SpotifySettings
     {
-        public SpotifySettings(string clientId) => ClientId = clientId;
+        public SpotifySettings(string clientId, string? deviceId = null, string? deviceName = null)
+        {
+            ClientId = clientId;
+            DeviceId = deviceId;
+            DeviceName = deviceName;
+        }
         public string ClientId { get; }
+        public string? DeviceId { get; }
+        public string? DeviceName { get; }
     }
 
     internal sealed class SpotifyTrack
@@ -825,6 +922,12 @@ internal static partial class SpotifyApiPlayback
     {
         [DataMember(Name = "client_id")]
         public string? ClientId { get; set; }
+
+        [DataMember(Name = "device_id", EmitDefaultValue = false)]
+        public string? DeviceId { get; set; }
+
+        [DataMember(Name = "device_name", EmitDefaultValue = false)]
+        public string? DeviceName { get; set; }
     }
 
     [DataContract]
@@ -851,7 +954,7 @@ internal static partial class SpotifyApiPlayback
     }
 
     [DataContract]
-    private sealed class SpotifyDevice
+    internal sealed class SpotifyDevice
     {
         [DataMember(Name = "id")]
         public string? Id { get; set; }
@@ -867,6 +970,8 @@ internal static partial class SpotifyApiPlayback
 
         [DataMember(Name = "is_restricted")]
         public bool IsRestricted { get; set; }
+
+        public override string ToString() => Id is null ? "This computer" : $"{Name ?? "Spotify device"} ({Type ?? "device"})";
     }
 
     [DataContract]
@@ -946,5 +1051,13 @@ internal static partial class SpotifyApiPlayback
 
         [DataMember(Name = "ExpiresAtUnix")]
         public long ExpiresAtUnix { get; set; }
+    }
+}
+
+internal sealed class SpotifyDeviceUnavailableException : InvalidOperationException
+{
+    public SpotifyDeviceUnavailableException()
+        : base("The selected Spotify device is unavailable. Open Spotify on that device or choose another in Spotify settings.")
+    {
     }
 }

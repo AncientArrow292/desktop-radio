@@ -18,3 +18,4 @@ public sealed record RadioStation(
 {
     public IReadOnlyList<RadioTrack> TrackList => Tracks ?? Array.Empty<RadioTrack>();
 }
+

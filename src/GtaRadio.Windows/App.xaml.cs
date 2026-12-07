@@ -1,0 +1,439 @@
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using GtaRadio.Core;
+using GtaRadio.Playback;
+
+namespace GtaRadio.Windows;
+
+public partial class App : System.Windows.Application
+{
+#if PUBLIC_RELEASE
+    public const string DisplayName = "Desktop Radio";
+#else
+    public const string DisplayName = "GTA VI Radio";
+#endif
+
+    private static readonly TimeSpan TuningDelay = TimeSpan.FromMilliseconds(150);
+    private TrayHost? _trayHost;
+    private RadioOverlayWindow? _overlay;
+    private GlobalInputController? _globalInput;
+    private Mutex? _singleInstance;
+    private EventWaitHandle? _exitSignal;
+    private RegisteredWaitHandle? _exitWatcher;
+    private bool _exiting;
+    private bool _spotifySettingsOpen;
+    private RadioLibrary? _library;
+    private RadioLibraryWindow? _libraryWindow;
+    private System.Windows.Threading.DispatcherTimer? _retryTimer;
+    private readonly SemaphoreSlim _playbackLock = new(1);
+    private int _playbackRequest;
+    private CancellationTokenSource? _pendingStart;
+    private string? _playbackDevice;
+    private (string Id, bool IsLocalDesktop)? _lastPlaybackDevice;
+    private bool _playingOnDesktop;
+    private string? _lastTrackUri;
+    private RadioTrack? _playingTrack;
+    private RadioStation? _playingStation;
+
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        var restarting = e.Args.Any(argument => string.Equals(argument, "--restart", StringComparison.OrdinalIgnoreCase));
+        var ownsRestart = false;
+        using var restartLock = restarting ? new Mutex(true, RadioRestart.RestartMutexName, out ownsRestart) : null;
+        if (restarting && !ownsRestart)
+        {
+            Shutdown();
+            return;
+        }
+
+        try
+        {
+            if (restarting)
+            {
+                await RadioRestart.ClosePreviousInstancesAsync();
+            }
+
+            _singleInstance = new Mutex(true, "GtaRadio.Windows.SingleInstance", out var isFirstInstance);
+            if (!isFirstInstance)
+            {
+                Shutdown();
+                return;
+            }
+
+            InitializeRadio(e.Args);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                ex is InvalidOperationException ? ex.Message : DisplayName + " could not finish starting.",
+                DisplayName, MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
+        }
+        finally
+        {
+            if (ownsRestart)
+            {
+                restartLock!.ReleaseMutex();
+            }
+        }
+    }
+
+    private void InitializeRadio(string[] arguments)
+    {
+        _overlay = new RadioOverlayWindow();
+        _library = new RadioLibrary(SpotifyApiPlayback.LocalDataDirectory);
+        _overlay.PlaybackRequested += OnPlaybackRequested;
+        _globalInput = new GlobalInputController(_overlay);
+        _trayHost = new TrayHost(_globalInput.SelectorAvailable, _globalInput.PowerAvailable);
+        _trayHost.ShowOverlayRequested += (_, _) => _overlay.OpenFromTray();
+        _trayHost.SpotifySettingsRequested += (_, _) => ShowSpotifySettings();
+        _trayHost.LibraryRequested += (_, _) => OpenLibrary();
+        _trayHost.ExitRequested += (_, _) => RequestExit();
+        SpotifyDesktopStartup.TryHideMinimizedWindow();
+        RefreshLibrary();
+        try
+        {
+            if (_library.MarkSetupSeen() && !SpotifyApiPlayback.HasConnection)
+                Dispatcher.BeginInvoke(new Action(ShowSpotifySettings));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Debug.WriteLine(ex.Message); }
+
+        using var process = Process.GetCurrentProcess();
+        _exitSignal = new EventWaitHandle(false, EventResetMode.AutoReset, RadioRestart.ExitSignalName(process.Id));
+        _exitWatcher = ThreadPool.RegisterWaitForSingleObject(
+            _exitSignal, (_, _) => Dispatcher.BeginInvoke(new Action(RequestExit)), null, Timeout.Infinite, executeOnlyOnce: false);
+
+        if (arguments.Any(argument => string.Equals(argument, "--open", StringComparison.OrdinalIgnoreCase)))
+        {
+            _overlay.AllowsTransparency = false;
+            _overlay.WindowStyle = WindowStyle.SingleBorderWindow;
+            _overlay.ShowActivated = true;
+            _overlay.ShowInTaskbar = true;
+            _overlay.Topmost = false;
+            _overlay.Background = System.Windows.Media.Brushes.MidnightBlue;
+            _overlay.OpenFromTray();
+        }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        _exitWatcher?.Unregister(null);
+        _exitSignal?.Dispose();
+        _pendingStart?.Cancel();
+        _stationPlayback?.Cancel();
+        _stationWarmup?.Cancel();
+        _globalInput?.Dispose();
+        _trayHost?.Dispose();
+        _overlay?.Close();
+        _singleInstance?.Dispose();
+        base.OnExit(e);
+    }
+
+    private void ShowSpotifySettings()
+    {
+        if (_spotifySettingsOpen || _exiting || _library is not { } library)
+        {
+            return;
+        }
+
+        _spotifySettingsOpen = true;
+        try
+        {
+            new SpotifySetupWindow(StopForSpotifySettingsAsync, () => library.SetHistoryEnabled(false)).ShowDialog();
+        }
+        finally
+        {
+            _spotifySettingsOpen = false;
+        }
+    }
+
+    private IReadOnlyList<int> RefreshLibrary()
+    {
+        if (_overlay is null || _globalInput is null || _library is null) return Array.Empty<int>();
+        _overlay.ReplaceStations(_library.WithCustomStations(_overlay.Stations.Where(station => !station.Id.StartsWith("custom-", StringComparison.Ordinal)).ToArray()));
+        return _globalInput.SetPresets(_library.Presets);
+    }
+
+    private void OpenLibrary()
+    {
+        if (_libraryWindow is not null)
+        {
+            _libraryWindow.Activate();
+            return;
+        }
+        if (_library is null || _overlay is null || _exiting) return;
+        var window = _libraryWindow = new RadioLibraryWindow(_library, _overlay, RefreshLibrary);
+        window.Closed += (_, _) => _libraryWindow = null;
+        window.Show();
+    }
+
+    private void RememberTrack(SpotifyApiPlayback.SpotifyTrack track)
+    {
+        try { _library?.RememberTrack(track.Uri, track.Track); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Debug.WriteLine(ex.Message); }
+    }
+
+    private async Task<string?> StopForSpotifySettingsAsync(bool disconnecting)
+    {
+        CancelPlaybackCommands();
+        await _playbackLock.WaitAsync();
+        try
+        {
+            string? pauseNote = null;
+            try
+            {
+                await StopOwnedPlaybackAsync();
+            }
+            catch when (disconnecting)
+            {
+                ClearPlayback();
+                pauseNote = " Spotify could not confirm the audio paused.";
+            }
+            _stationBookmarks.Clear();
+            _preparedStations.Clear();
+            _lastPlaybackDevice = null;
+            _lastTrackUri = null;
+            _overlay?.RestorePlayback(null, null, false, "Radio off");
+            _trayHost?.SetPlaybackStatus("Radio off");
+            return pauseNote;
+        }
+        finally
+        {
+            _playbackLock.Release();
+        }
+    }
+
+    private void CancelPlaybackCommands()
+    {
+        CancelRetry();
+        _playbackRequest++;
+        _pendingStart?.Cancel();
+        _stationPlayback?.Cancel();
+        _stationWarmup?.Cancel();
+    }
+
+    private async Task StopOwnedPlaybackAsync()
+    {
+        if (_playbackDevice is { } device && _stationProgress is { } progress)
+        {
+            await SpotifyApiPlayback.PauseOwnedPlaybackAsync(device, progress.Tracks);
+        }
+        ClearPlayback();
+    }
+
+    private async void RequestExit()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+
+        _exiting = true;
+        CancelPlaybackCommands();
+        _trayHost?.SetPlaybackStatus("Stopping radio…");
+
+        // A play request that Spotify accepted can still be returning its device ID.
+        await _playbackLock.WaitAsync();
+        try
+        {
+            await StopOwnedPlaybackAsync();
+        }
+        catch (Exception)
+        {
+            _exiting = false;
+            _trayHost?.SetPlaybackStatus("Spotify could not be paused. Choose Exit to try again.");
+            return;
+        }
+        finally
+        {
+            _playbackLock.Release();
+        }
+
+        Shutdown();
+    }
+
+    private async void OnPlaybackRequested(object? sender, RadioPlaybackRequestedEventArgs e)
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        if (_spotifySettingsOpen)
+        {
+            _overlay?.RestorePlayback(_playingStation, _playingTrack, _playingTrack is not null, "Spotify settings is open");
+            return;
+        }
+
+        // Closing Spotify directly can leave the radio's power state on.
+        var reopenDesktop = !e.IsRadioOn && _playingOnDesktop && !SpotifyDesktopStartup.IsRunning();
+        var turnOn = e.IsRadioOn || reopenDesktop;
+        var startFresh = e.StartFresh || reopenDesktop;
+        CancelRetry();
+        var request = ++_playbackRequest;
+        _pendingStart?.Cancel();
+        if (!turnOn || startFresh || _playingStation?.Id != e.Station.Id)
+        {
+            _stationWarmup?.Cancel();
+        }
+        using var start = turnOn ? new CancellationTokenSource() : null;
+        _pendingStart = start;
+        await _playbackLock.WaitAsync();
+        try
+        {
+            if (request != _playbackRequest)
+            {
+                return;
+            }
+
+            if (reopenDesktop)
+            {
+                ClearPlayback();
+                _lastPlaybackDevice = null;
+                _overlay?.RestorePlayback(null, null, true, "Tuning…");
+            }
+
+            if (!turnOn)
+            {
+                await PauseRadioAsync();
+                _stationBookmarks.Clear();
+                _lastPlaybackDevice = null;
+                _lastTrackUri = null;
+            }
+            else if (startFresh || _playingStation?.Id != e.Station.Id)
+            {
+                if (startFresh)
+                {
+                    _stationBookmarks.Clear();
+                }
+                var tuning = SpotifyApiPlayback.HasConnection && SpotifyApiPlayback.PreferredDeviceId is null && !SpotifyDesktopStartup.IsRunning()
+                    ? "Opening Spotify…" : $"Tuning {e.Station.DisplayName}…";
+                _trayHost?.SetPlaybackStatus(tuning);
+                _overlay?.ShowPlayback(null, null, tuning);
+                if (e.Station.TrackList.Count == 0)
+                {
+                    await PauseForTuneAsync(!startFresh, allowTuningGap: false, start!.Token);
+                }
+                else
+                {
+                    _preparedStations.TryGetValue(e.Station.Id, out var preparedTracks);
+                    int? resumePosition = null;
+                    if (_stationBookmarks.TryGetValue(e.Station.Id, out var bookmark))
+                    {
+                        preparedTracks = bookmark.Tracks;
+                        resumePosition = bookmark.PositionMs;
+                    }
+
+                    var readyToStart = PauseForTuneAsync(
+                        !startFresh, !startFresh || _playbackDevice is not null, start!.Token);
+                    var playback = await SpotifyApiPlayback.PlayStationAsync(
+                        e.Station, _lastTrackUri, preparedTracks, resumePosition, _lastPlaybackDevice, readyToStart, start.Token);
+                    _preparedStations.Remove(e.Station.Id);
+                    _stationBookmarks.Remove(e.Station.Id);
+                    _playbackDevice = playback.DeviceId;
+                    _playingOnDesktop = playback.IsLocalDesktop;
+                    _lastPlaybackDevice = (playback.DeviceId, playback.IsLocalDesktop);
+                    _lastTrackUri = playback.Tracks[0].Uri;
+                    _playingStation = e.Station;
+                    _playingTrack = playback.Tracks[0].Track;
+                    RememberTrack(playback.Tracks[0]);
+                    _stationProgress = new StationProgress(playback.Tracks, 0, playback.PositionMs, playback.SampledAt, isPlaying: true);
+                    if (!_exiting)
+                    {
+                        var session = _stationPlayback = new CancellationTokenSource();
+                        _ = FollowStationAsync(e.Station, playback.DeviceId, playback.Tracks, playback.PositionMs, session);
+                    }
+                    if (request == _playbackRequest)
+                    {
+                        var warmup = _stationWarmup = new CancellationTokenSource();
+                        _ = WarmNearbyStationsAsync(e.Station, warmup);
+                    }
+                }
+            }
+
+            if (request == _playbackRequest)
+            {
+                _overlay?.ShowPlayback(_playingStation, _playingTrack);
+                _trayHost?.SetPlaybackStatus(turnOn ? $"Radio on · {e.Station.DisplayName}" : "Radio off");
+            }
+        }
+        catch (OperationCanceledException) when (start?.IsCancellationRequested == true)
+        {
+            // A newer radio command replaced this start while Spotify was preparing.
+        }
+        catch (Exception ex)
+        {
+            if (request == _playbackRequest)
+            {
+                var message = ex is InvalidOperationException ? ex.Message : "Spotify is unavailable. Try again.";
+                var retry = turnOn ? ex as SpotifyRateLimitException : null;
+                if (ex is SpotifyQuotaExceededException) _stationPlayback?.Cancel();
+                var isRadioOn = _playingTrack is not null || (turnOn && !startFresh) || retry is not null;
+                _overlay?.RestorePlayback(_playingStation, _playingTrack, isRadioOn, message);
+                _trayHost?.SetPlaybackStatus(message);
+                if (retry is not null) ScheduleRetry(e, request, retry.RetryDelayMs);
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_pendingStart, start))
+            {
+                _pendingStart = null;
+            }
+
+            _playbackLock.Release();
+        }
+    }
+
+    private void CancelRetry()
+    {
+        _retryTimer?.Stop();
+        _retryTimer = null;
+    }
+
+    private void ScheduleRetry(RadioPlaybackRequestedEventArgs request, int revision, int delayMs)
+    {
+        var timer = _retryTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(delayMs),
+        };
+        timer.Tick += (_, _) =>
+        {
+            if (_spotifySettingsOpen && !_exiting && revision == _playbackRequest)
+            {
+                timer.Interval = TimeSpan.FromSeconds(2);
+                return;
+            }
+            timer.Stop();
+            if (!ReferenceEquals(_retryTimer, timer)) return;
+            _retryTimer = null;
+            if (revision == _playbackRequest && !_exiting) OnPlaybackRequested(this, request);
+        };
+        timer.Start();
+    }
+
+    private async Task PauseRadioAsync()
+    {
+        if (_playbackDevice is null)
+        {
+            return;
+        }
+
+        await SpotifyApiPlayback.PauseAsync(_playbackDevice);
+        ClearPlayback();
+    }
+
+    private void ClearPlayback()
+    {
+        _stationPlayback?.Cancel();
+        _stationPlayback = null;
+        _playbackDevice = null;
+        _playingOnDesktop = false;
+        _playingStation = null;
+        _playingTrack = null;
+        _stationProgress = null;
+    }
+}
+

@@ -34,3 +34,4 @@ public static class RadioStationCatalog
         new("worldwide-fm", "Worldwide FM", 22)
     };
 }
+

@@ -1,0 +1,7 @@
+**/bin/
+**/obj/
+/artifacts/
+/tmp/
+spotify.json
+spotify-token.json
+radio-library.json
