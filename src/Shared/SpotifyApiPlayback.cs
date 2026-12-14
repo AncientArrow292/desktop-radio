@@ -39,7 +39,8 @@ internal static partial class SpotifyApiPlayback
 
     public static async Task<(string DeviceId, bool IsLocalDesktop, SpotifyTrack[] Tracks, int PositionMs, long SampledAt)> PlayStationAsync(
         RadioStation station, string? previousTrackUri, SpotifyTrack[]? preparedTracks, int? resumePositionMs,
-        (string Id, bool IsLocalDesktop)? previousDevice, Task readyToStart, CancellationToken cancellationToken)
+        (string Id, bool IsLocalDesktop)? previousDevice, Task readyToStart, CancellationToken cancellationToken,
+        bool recoveringConnection = false)
     {
         var preparation = PrepareTuneAsync(station, previousTrackUri, preparedTracks, cancellationToken);
         await Task.WhenAll(preparation, readyToStart).ConfigureAwait(false);
@@ -49,7 +50,7 @@ internal static partial class SpotifyApiPlayback
         var body = CreatePlayRequest(tracks, startPosition);
 
         var (deviceId, isLocalDesktop) = await StartOnPlaybackDeviceAsync(
-            accessToken, body, startedDesktop, preferredDevice, previousDevice, cancellationToken).ConfigureAwait(false);
+            accessToken, body, startedDesktop, preferredDevice, previousDevice, recoveringConnection, cancellationToken).ConfigureAwait(false);
         var (positionMs, sampledAt) = await VerifyStartPositionAsync(
             accessToken, deviceId, first.Uri, startPosition, cancellationToken).ConfigureAwait(false);
         if (isLocalDesktop)
@@ -313,7 +314,7 @@ internal static partial class SpotifyApiPlayback
     private static async Task<(string DeviceId, bool IsLocalDesktop)> StartOnPlaybackDeviceAsync(
         string accessToken, string body, bool startedDesktop, string? preferredDevice,
         (string Id, bool IsLocalDesktop)? previousDevice,
-        CancellationToken cancellationToken)
+        bool recoveringConnection, CancellationToken cancellationToken)
     {
         if (preferredDevice is not null)
         {
@@ -339,17 +340,18 @@ internal static partial class SpotifyApiPlayback
             }
         }
 
-        var desktop = await StartOnDesktopAsync(accessToken, body, startedDesktop, cancellationToken).ConfigureAwait(false);
+        var desktop = await StartOnDesktopAsync(accessToken, body, startedDesktop, recoveringConnection, cancellationToken).ConfigureAwait(false);
         return (desktop.Id!, true);
     }
 
     private static async Task<SpotifyDevice> StartOnDesktopAsync(
-        string accessToken, string body, bool startedDesktop, CancellationToken cancellationToken)
+        string accessToken, string body, bool startedDesktop, bool recoveringConnection, CancellationToken cancellationToken)
     {
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         startup.CancelAfter(DesktopStartupTimeout);
         var launchesRemaining = startedDesktop ? 1 : 2;
         var windowHidden = false;
+        var wakeAt = recoveringConnection && !startedDesktop ? DateTimeOffset.UtcNow.AddSeconds(5) : DateTimeOffset.MaxValue;
         try
         {
             if (startedDesktop)
@@ -372,12 +374,20 @@ internal static partial class SpotifyApiPlayback
                     {
                         return device;
                     }
+                    if (device is null && DateTimeOffset.UtcNow >= wakeAt)
+                    {
+                        wakeAt = DateTimeOffset.MaxValue;
+                        startup.Token.ThrowIfCancellationRequested();
+                        try { SpotifyDesktopStartup.StartMinimized(); }
+                        catch (InvalidOperationException) { /* Spotify may use a different install location. */ }
+                    }
                 }
                 else if (launchesRemaining > 0)
                 {
                     SpotifyDesktopStartup.StartMinimized();
                     launchesRemaining--;
                     windowHidden = false;
+                    wakeAt = DateTimeOffset.MaxValue;
                 }
 
                 await Task.Delay(DevicePollInterval, startup.Token).ConfigureAwait(false);
@@ -385,7 +395,7 @@ internal static partial class SpotifyApiPlayback
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new InvalidOperationException("Spotify did not become available. Check that the desktop client is signed in.");
+            throw new SpotifyDeviceUnavailableException("Spotify did not become available. Check that the desktop client is signed in.");
         }
     }
 
@@ -494,6 +504,7 @@ internal static partial class SpotifyApiPlayback
             return;
         }
 
+        CheckServiceAvailability(response);
         throw new InvalidOperationException(response.StatusCode switch
         {
             HttpStatusCode.Unauthorized => "Reconnect Spotify from the tray.",
@@ -501,6 +512,18 @@ internal static partial class SpotifyApiPlayback
             HttpStatusCode.NotFound => "Activate a Spotify device and try again.",
             _ => $"Spotify returned HTTP {(int)response.StatusCode}."
         });
+    }
+
+    private static void CheckServiceAvailability(HttpResponseMessage response)
+    {
+        if (response.StatusCode is not (HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout))
+            return;
+
+        var retry = response.Headers.RetryAfter;
+        var delay = retry?.Date is { } retryAt
+            ? retryAt - DateTimeOffset.UtcNow
+            : retry?.Delta ?? TimeSpan.Zero;
+        throw new SpotifyServiceUnavailableException((int)response.StatusCode, delay);
     }
 
     private static async Task<string> GetAccessTokenAsync()
@@ -751,6 +774,7 @@ internal static partial class SpotifyApiPlayback
         using var response = await Http.PostAsync("https://accounts.spotify.com/api/token", content).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
+            CheckServiceAvailability(response);
             throw new InvalidOperationException("Spotify could not finish sign-in. Check the Client ID and exact redirect URI in your Spotify app settings.");
         }
 
@@ -768,6 +792,7 @@ internal static partial class SpotifyApiPlayback
         using var response = await Http.PostAsync("https://accounts.spotify.com/api/token", content).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
+            CheckServiceAvailability(response);
             return null;
         }
 
@@ -1056,8 +1081,9 @@ internal static partial class SpotifyApiPlayback
 
 internal sealed class SpotifyDeviceUnavailableException : InvalidOperationException
 {
-    public SpotifyDeviceUnavailableException()
-        : base("The selected Spotify device is unavailable. Open Spotify on that device or choose another in Spotify settings.")
+    public SpotifyDeviceUnavailableException(
+        string message = "The selected Spotify device is unavailable. Open Spotify on that device or choose another in Spotify settings.")
+        : base(message)
     {
     }
 }

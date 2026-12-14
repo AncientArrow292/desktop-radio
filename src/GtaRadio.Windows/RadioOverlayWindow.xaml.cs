@@ -261,7 +261,7 @@ public partial class RadioOverlayWindow : Window
         Refresh();
     }
 
-    internal void RestorePlayback(RadioStation? station, RadioTrack? track, bool isRadioOn, string message)
+    internal void RestorePlayback(RadioStation? station, RadioTrack? track, bool isRadioOn, string message, bool keepSelection = false)
     {
         var index = _state.SelectedIndex;
         if (station is not null)
@@ -276,7 +276,7 @@ public partial class RadioOverlayWindow : Window
             }
         }
 
-        _state.Restore(_sessionActive ? _state.SelectedIndex : index, isRadioOn);
+        _state.Restore(_sessionActive || keepSelection ? _state.SelectedIndex : index, isRadioOn);
         ShowPlayback(station, track, message);
     }
 

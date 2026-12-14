@@ -33,7 +33,7 @@ The beta package contains no account configuration or credentials. The app store
 
 Open **Radio library** from the tray to save up to six preset stations with configurable **Ctrl + Shift + Alt** shortcuts, import or export station lists, or enable a local **Recently heard** list. Add a station by entering one `Artist - Song` per line. Shared JSON files include station names and tracks only. **Recently heard** is off by default and has an **Open in Spotify** action.
 
-The tray reports missing devices and Spotify rate-limit retry times. The radio retries temporary limits while it remains on. If your developer account's quota runs out, wait and use **Test connection** before tuning again. Exit pauses playback started by the radio.
+The tray reports missing devices, Spotify rate-limit retry times, and temporary service errors. The radio retries HTTP 503 automatically and follows Spotify's retry time when supplied. After an internet drop, it reconnects while the radio is on, starts Spotify in the background if needed, and resumes the station if playback stopped. Turning the radio off cancels recovery. If your developer account's quota runs out, wait and use **Test connection** before tuning again. Exit pauses playback started by the radio.
 
 ## Build and publish
 

@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Windows;
 using GtaRadio.Core;
 using GtaRadio.Playback;
@@ -15,6 +17,7 @@ public partial class App : System.Windows.Application
 #endif
 
     private static readonly TimeSpan TuningDelay = TimeSpan.FromMilliseconds(150);
+    private const int SpotifyServiceRetryLimit = 3;
     private TrayHost? _trayHost;
     private RadioOverlayWindow? _overlay;
     private GlobalInputController? _globalInput;
@@ -26,12 +29,13 @@ public partial class App : System.Windows.Application
     private RadioLibrary? _library;
     private RadioLibraryWindow? _libraryWindow;
     private System.Windows.Threading.DispatcherTimer? _retryTimer;
+    private bool _waitingForNetwork;
+    private int _networkLossRevision;
     private readonly SemaphoreSlim _playbackLock = new(1);
     private int _playbackRequest;
     private CancellationTokenSource? _pendingStart;
     private string? _playbackDevice;
     private (string Id, bool IsLocalDesktop)? _lastPlaybackDevice;
-    private bool _playingOnDesktop;
     private string? _lastTrackUri;
     private RadioTrack? _playingTrack;
     private RadioStation? _playingStation;
@@ -92,6 +96,7 @@ public partial class App : System.Windows.Application
         _trayHost.SpotifySettingsRequested += (_, _) => ShowSpotifySettings();
         _trayHost.LibraryRequested += (_, _) => OpenLibrary();
         _trayHost.ExitRequested += (_, _) => RequestExit();
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
         SpotifyDesktopStartup.TryHideMinimizedWindow();
         RefreshLibrary();
         try
@@ -120,6 +125,8 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+        CancelRetry();
         _exitWatcher?.Unregister(null);
         _exitSignal?.Dispose();
         _pendingStart?.Cancel();
@@ -255,25 +262,28 @@ public partial class App : System.Windows.Application
         Shutdown();
     }
 
-    private async void OnPlaybackRequested(object? sender, RadioPlaybackRequestedEventArgs e)
+    private async void OnPlaybackRequested(object? sender, RadioPlaybackRequestedEventArgs e) =>
+        await ApplyPlaybackRequestAsync(e, serviceRetries: 0);
+
+    private async Task ApplyPlaybackRequestAsync(RadioPlaybackRequestedEventArgs e, int serviceRetries, int networkRetries = 0)
     {
         if (_exiting)
         {
             return;
         }
-        if (_spotifySettingsOpen)
+        if (_spotifySettingsOpen && e.IsRadioOn)
         {
-            _overlay?.RestorePlayback(_playingStation, _playingTrack, _playingTrack is not null, "Spotify settings is open");
+            _overlay?.RestorePlayback(_playingStation, _playingTrack, _playingTrack is not null || _retryTimer is not null,
+                "Spotify settings is open");
             return;
         }
 
-        // Closing Spotify directly can leave the radio's power state on.
-        var reopenDesktop = !e.IsRadioOn && _playingOnDesktop && !SpotifyDesktopStartup.IsRunning();
-        var turnOn = e.IsRadioOn || reopenDesktop;
-        var startFresh = e.StartFresh || reopenDesktop;
+        var turnOn = e.IsRadioOn;
+        var startFresh = e.StartFresh;
         CancelRetry();
         var request = ++_playbackRequest;
         _pendingStart?.Cancel();
+        if (!turnOn) _stationPlayback?.Cancel();
         if (!turnOn || startFresh || _playingStation?.Id != e.Station.Id)
         {
             _stationWarmup?.Cancel();
@@ -286,13 +296,6 @@ public partial class App : System.Windows.Application
             if (request != _playbackRequest)
             {
                 return;
-            }
-
-            if (reopenDesktop)
-            {
-                ClearPlayback();
-                _lastPlaybackDevice = null;
-                _overlay?.RestorePlayback(null, null, true, "Tuning…");
             }
 
             if (!turnOn)
@@ -329,11 +332,11 @@ public partial class App : System.Windows.Application
                     var readyToStart = PauseForTuneAsync(
                         !startFresh, !startFresh || _playbackDevice is not null, start!.Token);
                     var playback = await SpotifyApiPlayback.PlayStationAsync(
-                        e.Station, _lastTrackUri, preparedTracks, resumePosition, _lastPlaybackDevice, readyToStart, start.Token);
+                        e.Station, _lastTrackUri, preparedTracks, resumePosition, _lastPlaybackDevice, readyToStart, start.Token,
+                        recoveringConnection: networkRetries > 0);
                     _preparedStations.Remove(e.Station.Id);
                     _stationBookmarks.Remove(e.Station.Id);
                     _playbackDevice = playback.DeviceId;
-                    _playingOnDesktop = playback.IsLocalDesktop;
                     _lastPlaybackDevice = (playback.DeviceId, playback.IsLocalDesktop);
                     _lastTrackUri = playback.Tracks[0].Uri;
                     _playingStation = e.Station;
@@ -369,11 +372,41 @@ public partial class App : System.Windows.Application
             {
                 var message = ex is InvalidOperationException ? ex.Message : "Spotify is unavailable. Try again.";
                 var retry = turnOn ? ex as SpotifyRateLimitException : null;
+                int? retryDelayMs = retry?.RetryDelayMs;
+                var waitingForNetwork = turnOn && IsConnectionFailure(ex);
+                if (waitingForNetwork || (turnOn && networkRetries > 0 && ex is SpotifyDeviceUnavailableException))
+                {
+                    _stationPlayback?.Cancel();
+                    retryDelayMs = NextConnectionRetryMs(networkRetries);
+                    networkRetries = Math.Min(networkRetries + 1, 5);
+                    message = waitingForNetwork ? ReconnectingStatus : "Waiting for the Spotify playback device to come back…";
+                }
+                else if (!turnOn && IsConnectionFailure(ex))
+                {
+                    ClearPlayback();
+                    _stationBookmarks.Clear();
+                    _lastPlaybackDevice = null;
+                    _lastTrackUri = null;
+                    message = "Radio off. Spotify could not confirm that playback paused.";
+                }
+                if (turnOn && ex is SpotifyServiceUnavailableException service)
+                {
+                    if (serviceRetries < SpotifyServiceRetryLimit)
+                    {
+                        retryDelayMs = service.RetryDelayMs(serviceRetries++);
+                        message += $" Retrying at {DateTimeOffset.Now.AddMilliseconds(retryDelayMs.Value):h:mm:ss tt}.";
+                    }
+                    else
+                    {
+                        message += " Try again later.";
+                    }
+                }
                 if (ex is SpotifyQuotaExceededException) _stationPlayback?.Cancel();
-                var isRadioOn = _playingTrack is not null || (turnOn && !startFresh) || retry is not null;
-                _overlay?.RestorePlayback(_playingStation, _playingTrack, isRadioOn, message);
+                var isRadioOn = _playingTrack is not null || (turnOn && !startFresh) || retryDelayMs is not null;
+                _overlay?.RestorePlayback(_playingStation, _playingTrack, isRadioOn, message, keepSelection: retryDelayMs is not null);
                 _trayHost?.SetPlaybackStatus(message);
-                if (retry is not null) ScheduleRetry(e, request, retry.RetryDelayMs);
+                if (retryDelayMs is int delay)
+                    ScheduleRetry(e, request, delay, serviceRetries, networkRetries, waitingForNetwork);
             }
         }
         finally
@@ -391,15 +424,28 @@ public partial class App : System.Windows.Application
     {
         _retryTimer?.Stop();
         _retryTimer = null;
+        _waitingForNetwork = false;
     }
 
-    private void ScheduleRetry(RadioPlaybackRequestedEventArgs request, int revision, int delayMs)
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) =>
+        Dispatcher.BeginInvoke(new Action(() => HandleNetworkAvailability(e.IsAvailable)));
+
+    private void HandleNetworkAvailability(bool available)
     {
+        if (!available) _networkLossRevision++;
+        else if (_waitingForNetwork && _retryTimer is { } timer)
+            timer.Interval = TimeSpan.FromMilliseconds(300);
+    }
+
+    private void ScheduleRetry(RadioPlaybackRequestedEventArgs request, int revision, int delayMs, int serviceRetries,
+        int networkRetries = 0, bool waitingForNetwork = false)
+    {
+        _waitingForNetwork = waitingForNetwork;
         var timer = _retryTimer = new System.Windows.Threading.DispatcherTimer
         {
             Interval = TimeSpan.FromMilliseconds(delayMs),
         };
-        timer.Tick += (_, _) =>
+        timer.Tick += async (_, _) =>
         {
             if (_spotifySettingsOpen && !_exiting && revision == _playbackRequest)
             {
@@ -409,10 +455,15 @@ public partial class App : System.Windows.Application
             timer.Stop();
             if (!ReferenceEquals(_retryTimer, timer)) return;
             _retryTimer = null;
-            if (revision == _playbackRequest && !_exiting) OnPlaybackRequested(this, request);
+            _waitingForNetwork = false;
+            if (revision == _playbackRequest && !_exiting) await ApplyPlaybackRequestAsync(request, serviceRetries, networkRetries);
         };
         timer.Start();
     }
+
+    private const string ReconnectingStatus = "Connection to Spotify lost. Reconnecting automatically…";
+    private static bool IsConnectionFailure(Exception error) => error is HttpRequestException or OperationCanceledException;
+    private static int NextConnectionRetryMs(int retries) => Math.Min(30_000, 3000 << Math.Min(retries, 4));
 
     private async Task PauseRadioAsync()
     {
@@ -430,7 +481,6 @@ public partial class App : System.Windows.Application
         _stationPlayback?.Cancel();
         _stationPlayback = null;
         _playbackDevice = null;
-        _playingOnDesktop = false;
         _playingStation = null;
         _playingTrack = null;
         _stationProgress = null;

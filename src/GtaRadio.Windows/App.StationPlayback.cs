@@ -131,11 +131,15 @@ public partial class App
             var pollDelay = TimeSpan.FromMilliseconds(boundary.InitialPollMs(now));
             SpotifyTrack[]? nextBatch = null;
             var showRecovery = false;
+            var serviceRetries = 0;
+            var connectionRetries = 0;
+            var networkLossRevision = _networkLossRevision;
             try
             {
                 while (true)
                 {
                     await Task.Delay(pollDelay, cancellationToken);
+                    var playbackRequest = _playbackRequest;
                     try
                     {
                         var playback = await SpotifyApiPlayback.GetPlaybackAsync(cancellationToken);
@@ -153,6 +157,33 @@ public partial class App
                         var last = tracks[tracks.Length - 1];
                         var index = Array.FindIndex(tracks, track => track.Uri == playback.TrackUri);
                         var current = index >= 0 ? tracks[index] : null;
+                        var connectionWasLost = connectionRetries > 0 || networkLossRevision != _networkLossRevision;
+                        if (connectionWasLost && playbackRequest == _playbackRequest && _pendingStart is null && _retryTimer is null
+                            && ShouldResumeAfterConnectionLoss(playback.DeviceId, current is not null, playback.IsPlaying))
+                        {
+                            if (current is not null && playback.ProgressMs is int stoppedAt)
+                                _stationBookmarks[station.Id] = (tracks.Skip(index).ToArray(), stoppedAt);
+                            else if (_stationProgress is { } progress)
+                                _stationBookmarks[station.Id] = progress.LastKnownBookmark();
+
+                            ClearPlayback();
+                            _lastPlaybackDevice = null;
+                            _overlay?.ShowPlayback(station, null, ReconnectingStatus);
+                            _trayHost?.SetPlaybackStatus(ReconnectingStatus);
+                            ScheduleRetry(new RadioPlaybackRequestedEventArgs(station, true, false, false),
+                                playbackRequest, 300, 0, networkRetries: 1);
+                            return;
+                        }
+
+                        // If another track started while we were offline, leave that playback alone.
+                        if (connectionWasLost && playback.IsPlaying && playback.TrackUri is not null && current is null
+                            && playbackRequest == _playbackRequest && _pendingStart is null && _retryTimer is null)
+                        {
+                            ClearPlayback();
+                            _overlay?.RestorePlayback(null, null, false, "Spotify started playing outside the radio.");
+                            _trayHost?.SetPlaybackStatus("Spotify started playing outside the radio.");
+                            return;
+                        }
                         if (boundary.ReachedEnd(current, last, playback.ProgressMs, playback.IsPlaying, now))
                         {
                             nextBatch ??= await SpotifyApiPlayback.PrepareNextBatchAsync(station, last, cancellationToken);
@@ -163,6 +194,9 @@ public partial class App
                             pollDelay = TimeSpan.FromMilliseconds(boundary.InitialPollMs(now));
                             nextBatch = null;
                             showRecovery = false;
+                            serviceRetries = 0;
+                            connectionRetries = 0;
+                            networkLossRevision = _networkLossRevision;
                             continue;
                         }
 
@@ -193,6 +227,9 @@ public partial class App
                             _overlay?.ShowPlayback(station, null, noDevice);
                             _trayHost?.SetPlaybackStatus(noDevice);
                         }
+                        serviceRetries = 0;
+                        connectionRetries = 0;
+                        networkLossRevision = _networkLossRevision;
                     }
                     catch (Exception ex) when (!cancellationToken.IsCancellationRequested
                         && (ex is HttpRequestException or SerializationException or InvalidOperationException or OperationCanceledException))
@@ -211,6 +248,23 @@ public partial class App
                             pollDelay = TimeSpan.FromMilliseconds(limit.RetryDelayMs);
                             _trayHost?.SetPlaybackStatus(limit.Message);
                             _overlay?.ShowPlayback(station, null, limit.Message);
+                        }
+                        else if (ex is SpotifyServiceUnavailableException service)
+                        {
+                            showRecovery = true;
+                            pollDelay = TimeSpan.FromMilliseconds(service.RetryDelayMs(serviceRetries));
+                            serviceRetries = Math.Min(3, serviceRetries + 1);
+                            var message = $"{service.Message} Retrying at {DateTimeOffset.Now.Add(pollDelay):h:mm:ss tt}.";
+                            _trayHost?.SetPlaybackStatus(message);
+                            _overlay?.ShowPlayback(station, null, message);
+                        }
+                        else if (IsConnectionFailure(ex))
+                        {
+                            showRecovery = true;
+                            pollDelay = TimeSpan.FromMilliseconds(Math.Min(15_000, NextConnectionRetryMs(connectionRetries)));
+                            connectionRetries = Math.Min(connectionRetries + 1, 5);
+                            _trayHost?.SetPlaybackStatus(ReconnectingStatus);
+                            _overlay?.ShowPlayback(station, null, ReconnectingStatus);
                         }
                         else
                         {
@@ -238,6 +292,9 @@ public partial class App
             }
         }
     }
+
+    private static bool ShouldResumeAfterConnectionLoss(string? activeDevice, bool isRadioTrack, bool isPlaying) =>
+        !isPlaying && (activeDevice is null || isRadioTrack);
 
     private async Task ContinueStationAsync(
         RadioStation station, string deviceId, SpotifyTrack[] tracks, CancellationToken cancellationToken)
@@ -289,6 +346,8 @@ public partial class App
         }
 
         public SpotifyTrack[] Tracks { get; }
+
+        public (SpotifyTrack[] Tracks, int PositionMs) LastKnownBookmark() => BookmarkAt(_sampledAt);
 
         public (SpotifyTrack[] Tracks, int PositionMs) BookmarkAt(long pausedAt)
         {
