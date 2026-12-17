@@ -5,3 +5,6 @@
 spotify.json
 spotify-token.json
 radio-library.json
+/img/
+/src/GtaRadio.Windows/assets/GtaRadio.ico
+/src/GtaRadio.Windows/assets/GtaRadio-GTAOnline.png

@@ -13,6 +13,18 @@ if ($releaseVersion.Major -gt 255 -or $releaseVersion.Minor -gt 255 -or $release
 
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $project = Join-Path $projectRoot 'src/GtaRadio.Windows/GtaRadio.Windows.csproj'
+$manifestPath = Join-Path $projectRoot 'src/GtaRadio.Core/data/radio-manifest.json'
+$artworkPath = Join-Path $projectRoot 'img'
+$iconPath = Join-Path $projectRoot 'src/GtaRadio.Windows/assets/GtaRadio.ico'
+$stations = (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).stations
+$missingArtwork = @(foreach ($station in $stations) {
+    if ($station.artwork) {
+        $filename = [IO.Path]::GetFileName($station.artwork)
+        if (!(Test-Path -LiteralPath (Join-Path $artworkPath $filename) -PathType Leaf)) { $filename }
+    }
+})
+if (!(Test-Path -LiteralPath $iconPath -PathType Leaf)) { $missingArtwork += 'GtaRadio.ico' }
+if ($missingArtwork) { throw "The installer needs the original artwork files. Missing: $($missingArtwork -join ', ')." }
 $installerSource = Join-Path $PSScriptRoot 'DesktopRadio.wxs'
 $artifactFolder = Join-Path $projectRoot "artifacts/windows/$Version"
 $toolFolder = Join-Path $projectRoot 'tmp/release-tools'

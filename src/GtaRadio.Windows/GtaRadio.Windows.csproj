@@ -9,18 +9,23 @@
     <Nullable>enable</Nullable>
     <RootNamespace>GtaRadio.Windows</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationIcon Condition="'$(PublicRelease)' != 'true'">assets\GtaRadio.ico</ApplicationIcon>
+    <ApplicationIcon Condition="Exists('assets\GtaRadio.ico')">assets\GtaRadio.ico</ApplicationIcon>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(PublicRelease)' == 'true'">
     <DefineConstants>$(DefineConstants);PUBLIC_RELEASE</DefineConstants>
   </PropertyGroup>
 
+  <PropertyGroup Condition="Exists('..\..\img')">
+    <DefineConstants>$(DefineConstants);BUNDLED_STATION_ARTWORK</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
     <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
     <ProjectReference Include="..\GtaRadio.Core\GtaRadio.Core.csproj" />
-    <Resource Condition="'$(PublicRelease)' != 'true'" Include="assets\GtaRadio-GTAOnline.png" />
-    <Resource Condition="'$(PublicRelease)' != 'true'" Include="..\..\img\*.png" Link="assets\station-logos\%(Filename)%(Extension)" />
+    <Resource Condition="Exists('assets\GtaRadio-GTAOnline.png')" Include="assets\GtaRadio-GTAOnline.png" />
+    <EmbeddedResource Condition="Exists('assets\GtaRadio.ico')" Include="assets\GtaRadio.ico" LogicalName="DesktopRadio.Tray.ico" />
+    <Resource Include="..\..\img\*.png" Link="assets\station-logos\%(Filename)%(Extension)" />
     <Resource Include="..\Shared\assets\fonts\BarlowCondensed-Bold.ttf" Link="assets\fonts\BarlowCondensed-Bold.ttf" />
     <None Include="..\Shared\assets\fonts\OFL-Barlow.txt" Link="OFL-Barlow.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\PRIVACY.txt" Link="PRIVACY.txt" CopyToOutputDirectory="PreserveNewest" />

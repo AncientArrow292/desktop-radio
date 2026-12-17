@@ -1,6 +1,6 @@
 # Desktop Radio for Windows
 
-Desktop Radio is a tray utility for private Spotify listening. It groups songs into stations and lets you tune in at a random point. A station keeps its place while you tune away and return during the same session. This beta includes the station catalog and text station tiles.
+Desktop Radio is a tray utility for private Spotify listening with the personalized station artwork, tray icon, and station selector. It groups songs into stations and lets you tune in at a random point. A station keeps its place while you tune away and return during the same session.
 
 Each listener sets up their own Spotify Developer app and signs in with their own Spotify Premium account. You will need your developer app's Client ID.
 
@@ -37,13 +37,13 @@ The tray reports missing devices, Spotify rate-limit retry times, and temporary 
 
 ## Build and publish
 
-Run the following on Windows with the .NET 8 SDK. The script installs the pinned WiX CLI into the project's temporary tools folder when needed and writes the two MSIs and their checksums to `artifacts/windows/0.1.5`.
+Run the following on Windows with the .NET 8 SDK. The script installs the pinned WiX CLI into the project's temporary tools folder when needed and writes the two MSIs and their checksums to `artifacts/windows/0.2.1`.
 
 ```powershell
-.\packaging\windows\Build-Installers.ps1 -Version 0.1.5
+.\packaging\windows\Build-Installers.ps1 -Version 0.2.1
 ```
 
-For a GitHub beta, create a pre-release for the version and attach the two MSIs and `SHA256SUMS.txt`. Use the installation and Spotify setup sections above as the release description. The build script produces the release variant with text tiles and no bundled station artwork or Spotify credentials.
+The build script uses the PNGs in `img` and the original `src/GtaRadio.Windows/assets/GtaRadio.ico`. It packages the personalized design. Each installation keeps Spotify credentials, presets, and listening history in the listener’s Windows profile.
 
 ## macOS
 

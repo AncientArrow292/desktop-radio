@@ -87,6 +87,14 @@ public sealed class TrayHost : IDisposable
 
     private static Icon LoadApplicationIcon(out bool ownsIcon)
     {
+        using var artwork = typeof(TrayHost).Assembly.GetManifestResourceStream("DesktopRadio.Tray.ico");
+        if (artwork is not null)
+        {
+            using var icon = new Icon(artwork);
+            ownsIcon = true;
+            return (Icon)icon.Clone();
+        }
+
         using var process = Process.GetCurrentProcess();
         var processPath = process.MainModule?.FileName;
         if (!string.IsNullOrWhiteSpace(processPath))

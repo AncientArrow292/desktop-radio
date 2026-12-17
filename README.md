@@ -1,6 +1,6 @@
 # Desktop Radio
 
-Desktop Radio is a Windows tray app for tuning between stations using your Spotify Premium account. It starts partway through a song when you tune in and remembers each station's position while the radio is on.
+Desktop Radio is a Windows tray app for tuning between stations using your Spotify Premium account. It uses the personalized station selector, remembers each station's place while the radio is on, and reconnects to Spotify after interrupted connections.
 
 [Download the Windows beta and read the setup instructions](https://github.com/AncientArrow292/desktop-radio/releases).
 
@@ -11,10 +11,10 @@ Each listener creates their own Spotify Developer app and signs in with their ow
 On Windows with the .NET 8 SDK, run:
 
 ```powershell
-.\packaging\windows\Build-Installers.ps1 -Version 0.1.5
+.\packaging\windows\Build-Installers.ps1 -Version 0.2.1
 ```
 
-The script builds x64 and x86 installers and writes their SHA-256 checksums.
+Use the station PNGs from the project’s artwork folder in `img` and the project’s `GtaRadio.ico` in `src/GtaRadio.Windows/assets`. The script checks the required artwork, builds the x64 and x86 installers, and writes their SHA-256 checksums.
 
 ## macOS preview
 

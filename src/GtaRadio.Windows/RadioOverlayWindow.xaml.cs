@@ -502,12 +502,12 @@ public sealed class StationTileViewModel
             }
         }
 
-#if PUBLIC_RELEASE
-        return null;
-#else
+#if BUNDLED_STATION_ARTWORK
         return string.IsNullOrWhiteSpace(station.ArtworkPath)
             ? null
             : $"/GtaRadio.Windows;component/assets/{station.ArtworkPath!.Replace('\\', '/')}";
+#else
+        return null;
 #endif
     }
 }
