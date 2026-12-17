@@ -96,6 +96,7 @@ public partial class App : System.Windows.Application
         _trayHost.SpotifySettingsRequested += (_, _) => ShowSpotifySettings();
         _trayHost.LibraryRequested += (_, _) => OpenLibrary();
         _trayHost.ExitRequested += (_, _) => RequestExit();
+        InitializeListening(_library, _overlay, _trayHost);
         NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
         SpotifyDesktopStartup.TryHideMinimizedWindow();
         RefreshLibrary();
@@ -132,6 +133,9 @@ public partial class App : System.Windows.Application
         _pendingStart?.Cancel();
         _stationPlayback?.Cancel();
         _stationWarmup?.Cancel();
+        StopMusicCaptions();
+        _localAudio?.Dispose();
+        _controller?.Dispose();
         _globalInput?.Dispose();
         _trayHost?.Dispose();
         _overlay?.Close();
@@ -149,7 +153,10 @@ public partial class App : System.Windows.Application
         _spotifySettingsOpen = true;
         try
         {
-            new SpotifySetupWindow(StopForSpotifySettingsAsync, () => library.SetHistoryEnabled(false)).ShowDialog();
+            new SpotifySetupWindow(StopForSpotifySettingsAsync, () => library.SetHistoryEnabled(false))
+            {
+                ChangePlaybackDeviceAsync = ChangeSpotifyDeviceAsync,
+            }.ShowDialog();
         }
         finally
         {
@@ -160,7 +167,7 @@ public partial class App : System.Windows.Application
     private IReadOnlyList<int> RefreshLibrary()
     {
         if (_overlay is null || _globalInput is null || _library is null) return Array.Empty<int>();
-        _overlay.ReplaceStations(_library.WithCustomStations(_overlay.Stations.Where(station => !station.Id.StartsWith("custom-", StringComparison.Ordinal)).ToArray()));
+        _overlay.ReplaceStations(GetVisibleStations(_library));
         return _globalInput.SetPresets(_library.Presets);
     }
 
@@ -199,8 +206,8 @@ public partial class App : System.Windows.Application
                 ClearPlayback();
                 pauseNote = " Spotify could not confirm the audio paused.";
             }
-            _stationBookmarks.Clear();
             _preparedStations.Clear();
+            _localAudio?.Stop();
             _lastPlaybackDevice = null;
             _lastTrackUri = null;
             _overlay?.RestorePlayback(null, null, false, "Radio off");
@@ -220,13 +227,14 @@ public partial class App : System.Windows.Application
         _pendingStart?.Cancel();
         _stationPlayback?.Cancel();
         _stationWarmup?.Cancel();
+        StopMusicCaptions();
     }
 
     private async Task StopOwnedPlaybackAsync()
     {
-        if (_playbackDevice is { } device && _stationProgress is { } progress)
+        if (_playbackDevice is { } device && _playingQueue is { } queue)
         {
-            await SpotifyApiPlayback.PauseOwnedPlaybackAsync(device, progress.Tracks);
+            await SpotifyApiPlayback.PauseOwnedPlaybackAsync(device, queue);
         }
         ClearPlayback();
     }
@@ -240,6 +248,7 @@ public partial class App : System.Windows.Application
 
         _exiting = true;
         CancelPlaybackCommands();
+        _localAudio?.Stop();
         _trayHost?.SetPlaybackStatus("Stopping radio…");
 
         // A play request that Spotify accepted can still be returning its device ID.
@@ -265,13 +274,15 @@ public partial class App : System.Windows.Application
     private async void OnPlaybackRequested(object? sender, RadioPlaybackRequestedEventArgs e) =>
         await ApplyPlaybackRequestAsync(e, serviceRetries: 0);
 
-    private async Task ApplyPlaybackRequestAsync(RadioPlaybackRequestedEventArgs e, int serviceRetries, int networkRetries = 0)
+    private async Task ApplyPlaybackRequestAsync(RadioPlaybackRequestedEventArgs e, int serviceRetries, int networkRetries = 0,
+        bool allowWhileSettingsOpen = false)
     {
         if (_exiting)
         {
             return;
         }
-        if (_spotifySettingsOpen && e.IsRadioOn)
+        if (_spotifySettingsOpen && !allowWhileSettingsOpen && e.IsRadioOn
+            && e.Station.Kind == RadioStationKind.Music && _library?.MusicMuted != true)
         {
             _overlay?.RestorePlayback(_playingStation, _playingTrack, _playingTrack is not null || _retryTimer is not null,
                 "Spotify settings is open");
@@ -283,6 +294,7 @@ public partial class App : System.Windows.Application
         CancelRetry();
         var request = ++_playbackRequest;
         _pendingStart?.Cancel();
+        StopMusicCaptions();
         if (!turnOn) _stationPlayback?.Cancel();
         if (!turnOn || startFresh || _playingStation?.Id != e.Station.Id)
         {
@@ -300,16 +312,30 @@ public partial class App : System.Windows.Application
 
             if (!turnOn)
             {
+                _localAudio?.Stop();
                 await PauseRadioAsync();
-                _stationBookmarks.Clear();
+                ClearPlayback();
                 _lastPlaybackDevice = null;
                 _lastTrackUri = null;
             }
             else if (startFresh || _playingStation?.Id != e.Station.Id)
             {
-                if (startFresh)
+                _localAudio?.Stop();
+                if (e.Station.Kind == RadioStationKind.Talk || _library?.MusicMuted == true)
                 {
-                    _stationBookmarks.Clear();
+                    await StopOwnedPlaybackAsync();
+                    start!.Token.ThrowIfCancellationRequested();
+                    _playingStation = e.Station;
+                    if (e.Station.Kind == RadioStationKind.Talk)
+                    {
+                        _overlay?.ShowPlayback(e.Station, null, "Tuning spoken radio…");
+                        if (_library is { } library) _localAudio?.TuneTalk(e.Station, library.LocalRecordings(e.Station.Id));
+                    }
+                    else if (e.Station.TrackList.Count != 0)
+                    {
+                        StartMusicCaptions(e.Station);
+                    }
+                    return;
                 }
                 var tuning = SpotifyApiPlayback.HasConnection && SpotifyApiPlayback.PreferredDeviceId is null && !SpotifyDesktopStartup.IsRunning()
                     ? "Opening Spotify…" : $"Tuning {e.Station.DisplayName}…";
@@ -317,32 +343,28 @@ public partial class App : System.Windows.Application
                 _overlay?.ShowPlayback(null, null, tuning);
                 if (e.Station.TrackList.Count == 0)
                 {
-                    await PauseForTuneAsync(!startFresh, allowTuningGap: false, start!.Token);
+                    await PauseForTuneAsync(allowTuningGap: false, start!.Token);
                 }
                 else
                 {
+                    var (airing, position) = _broadcast.GetCurrent(e.Station, DateTimeOffset.UtcNow);
                     _preparedStations.TryGetValue(e.Station.Id, out var preparedTracks);
-                    int? resumePosition = null;
-                    if (_stationBookmarks.TryGetValue(e.Station.Id, out var bookmark))
-                    {
-                        preparedTracks = bookmark.Tracks;
-                        resumePosition = bookmark.PositionMs;
-                    }
+                    if (preparedTracks?[0].CatalogTrack != airing) preparedTracks = null;
 
-                    var readyToStart = PauseForTuneAsync(
-                        !startFresh, !startFresh || _playbackDevice is not null, start!.Token);
+                    var readyToStart = PauseForTuneAsync(!startFresh || _playbackDevice is not null, start!.Token);
                     var playback = await SpotifyApiPlayback.PlayStationAsync(
-                        e.Station, _lastTrackUri, preparedTracks, resumePosition, _lastPlaybackDevice, readyToStart, start.Token,
-                        recoveringConnection: networkRetries > 0);
+                        e.Station, null, preparedTracks, position, _lastPlaybackDevice, readyToStart, start.Token,
+                        recoveringConnection: networkRetries > 0, startWith: airing);
                     _preparedStations.Remove(e.Station.Id);
-                    _stationBookmarks.Remove(e.Station.Id);
                     _playbackDevice = playback.DeviceId;
                     _lastPlaybackDevice = (playback.DeviceId, playback.IsLocalDesktop);
                     _lastTrackUri = playback.Tracks[0].Uri;
                     _playingStation = e.Station;
                     _playingTrack = playback.Tracks[0].Track;
                     RememberTrack(playback.Tracks[0]);
-                    _stationProgress = new StationProgress(playback.Tracks, 0, playback.PositionMs, playback.SampledAt, isPlaying: true);
+                    _playingQueue = playback.Tracks;
+                    LearnBroadcastDurations(playback.Tracks);
+                    _broadcast.Observe(e.Station, playback.Tracks[0].CatalogTrack, playback.PositionMs, DateTimeOffset.UtcNow);
                     if (!_exiting)
                     {
                         var session = _stationPlayback = new CancellationTokenSource();
@@ -384,7 +406,6 @@ public partial class App : System.Windows.Application
                 else if (!turnOn && IsConnectionFailure(ex))
                 {
                     ClearPlayback();
-                    _stationBookmarks.Clear();
                     _lastPlaybackDevice = null;
                     _lastTrackUri = null;
                     message = "Radio off. Spotify could not confirm that playback paused.";
@@ -483,7 +504,7 @@ public partial class App : System.Windows.Application
         _playbackDevice = null;
         _playingStation = null;
         _playingTrack = null;
-        _stationProgress = null;
+        _playingQueue = null;
     }
 }
 

@@ -40,13 +40,31 @@ internal static partial class SpotifyApiPlayback
     public static async Task<(string DeviceId, bool IsLocalDesktop, SpotifyTrack[] Tracks, int PositionMs, long SampledAt)> PlayStationAsync(
         RadioStation station, string? previousTrackUri, SpotifyTrack[]? preparedTracks, int? resumePositionMs,
         (string Id, bool IsLocalDesktop)? previousDevice, Task readyToStart, CancellationToken cancellationToken,
-        bool recoveringConnection = false)
+        bool recoveringConnection = false, RadioTrack? startWith = null)
     {
-        var preparation = PrepareTuneAsync(station, previousTrackUri, preparedTracks, cancellationToken);
+        var tuneRequestedAt = Stopwatch.GetTimestamp();
+        var preparation = PrepareTuneAsync(station, previousTrackUri, preparedTracks, startWith, cancellationToken);
         await Task.WhenAll(preparation, readyToStart).ConfigureAwait(false);
         var (accessToken, startedDesktop, preferredDevice, tracks) = await preparation.ConfigureAwait(false);
+        var startPosition = resumePositionMs ?? ChooseStartPosition(tracks[0].DurationMs);
+        if (startWith is not null)
+        {
+            if (tracks[0].CatalogTrack != startWith) startPosition = 0;
+            else
+            {
+                var waitMs = (Stopwatch.GetTimestamp() - tuneRequestedAt) * 1000 / Stopwatch.Frequency;
+                startPosition = (int)Math.Min(int.MaxValue, startPosition + waitMs);
+            }
+            var index = 0;
+            while (index < tracks.Length - 1 && startPosition >= tracks[index].DurationMs)
+            {
+                startPosition -= tracks[index].DurationMs;
+                index++;
+            }
+            if (index > 0) tracks = tracks.Skip(index).ToArray();
+            startPosition = Math.Min(startPosition, tracks[0].DurationMs - 1);
+        }
         var first = tracks[0];
-        var startPosition = resumePositionMs ?? ChooseStartPosition(first.DurationMs);
         var body = CreatePlayRequest(tracks, startPosition);
 
         var (deviceId, isLocalDesktop) = await StartOnPlaybackDeviceAsync(
@@ -62,22 +80,23 @@ internal static partial class SpotifyApiPlayback
     }
 
     private static async Task<(string AccessToken, bool StartedDesktop, string? PreferredDevice, SpotifyTrack[] Tracks)> PrepareTuneAsync(
-        RadioStation station, string? previousTrackUri, SpotifyTrack[]? preparedTracks, CancellationToken cancellationToken)
+        RadioStation station, string? previousTrackUri, SpotifyTrack[]? preparedTracks, RadioTrack? startWith,
+        CancellationToken cancellationToken)
     {
         var accessToken = await GetAccessTokenAsync().ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         var preferredDevice = LoadSettings()?.DeviceId;
         var startedDesktop = preferredDevice is null && SpotifyDesktopStartup.TryStartIfClosed();
         var tracks = preparedTracks
-            ?? await ResolveStationBatchAsync(accessToken, station, previousTrackUri, null, cancellationToken).ConfigureAwait(false);
+            ?? await ResolveStationBatchAsync(accessToken, station, previousTrackUri, null, cancellationToken, startWith).ConfigureAwait(false);
         return (accessToken, startedDesktop, preferredDevice, tracks);
     }
 
     public static async Task<SpotifyTrack[]> PrepareNextBatchAsync(
-        RadioStation station, SpotifyTrack? previousTrack, CancellationToken cancellationToken)
+        RadioStation station, SpotifyTrack? previousTrack, CancellationToken cancellationToken, RadioTrack? startWith = null)
     {
         var accessToken = await GetAccessTokenAsync().ConfigureAwait(false);
-        return await ResolveStationBatchAsync(accessToken, station, previousTrack?.Uri, previousTrack?.CatalogTrack, cancellationToken)
+        return await ResolveStationBatchAsync(accessToken, station, previousTrack?.Uri, previousTrack?.CatalogTrack, cancellationToken, startWith)
             .ConfigureAwait(false);
     }
 
@@ -122,9 +141,10 @@ internal static partial class SpotifyApiPlayback
     }
 
     private static async Task<SpotifyTrack[]> ResolveStationBatchAsync(
-        string accessToken, RadioStation station, string? previousTrackUri, RadioTrack? after, CancellationToken cancellationToken)
+        string accessToken, RadioStation station, string? previousTrackUri, RadioTrack? after, CancellationToken cancellationToken,
+        RadioTrack? startWith)
     {
-        var candidates = OrderStationTracks(station.TrackList, after);
+        var candidates = OrderStationTracks(station.TrackList, after, startWith);
 
         var tracks = new List<SpotifyTrack>(TracksPerBatch);
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -143,7 +163,7 @@ internal static partial class SpotifyApiPlayback
                 {
                     continue;
                 }
-                if (track.Uri == previousTrackUri)
+                if (startWith is null && track.Uri == previousTrackUri)
                 {
                     repeat = track;
                 }
@@ -166,7 +186,7 @@ internal static partial class SpotifyApiPlayback
         throw new InvalidOperationException($"Spotify didn't find a playable match for {station.DisplayName}. Try tuning again.");
     }
 
-    private static RadioTrack[] OrderStationTracks(IReadOnlyList<RadioTrack> tracks, RadioTrack? after)
+    private static RadioTrack[] OrderStationTracks(IReadOnlyList<RadioTrack> tracks, RadioTrack? after, RadioTrack? startWith)
     {
         var catalog = tracks.Distinct().ToArray();
         if (catalog.Length == 0)
@@ -175,7 +195,11 @@ internal static partial class SpotifyApiPlayback
         }
 
         int start;
-        if (after is null)
+        if (startWith is not null)
+        {
+            start = Math.Max(0, Array.IndexOf(catalog, startWith));
+        }
+        else if (after is null)
         {
             lock (Random)
             {

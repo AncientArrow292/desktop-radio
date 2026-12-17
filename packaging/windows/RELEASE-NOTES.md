@@ -1,6 +1,6 @@
 # Desktop Radio for Windows
 
-Desktop Radio is a tray utility for private Spotify listening. It groups songs into stations and lets you tune in at a random point. A station keeps its place while you tune away and return during the same session. This beta includes the station catalog and text station tiles.
+Desktop Radio is a tray utility for private Spotify listening. Tune into the current point in a station's rotation. Station clocks continue while you listen elsewhere or turn the radio off. This build includes text station tiles.
 
 Each listener sets up their own Spotify Developer app and signs in with their own Spotify Premium account. You will need your developer app's Client ID.
 
@@ -35,12 +35,14 @@ Open **Radio library** from the tray to save up to six preset stations with conf
 
 The tray reports missing devices, Spotify rate-limit retry times, and temporary service errors. The radio retries HTTP 503 automatically and follows Spotify's retry time when supplied. After an internet drop, it reconnects while the radio is on, starts Spotify in the background if needed, and resumes the station if playback stopped. Turning the radio off cancels recovery. If your developer account's quota runs out, wait and use **Test connection** before tuning again. Exit pauses playback started by the radio.
 
+For portable or parked listening, use **Listening mode** in the tray. **Venue radio** gives you access to **Mudline FM** and two posters that add permanent stations to your dial. Open **Spoken radio and podcasts** to add your local spoken recordings for either talk station or to play an episode on demand. See the desktop controls for music mute, local volume, and controller shortcuts. [Listening controls](../../README.md#listening-modes-and-spoken-audio)
+
 ## Build and publish
 
-Run the following on Windows with the .NET 8 SDK. The script installs the pinned WiX CLI into the project's temporary tools folder when needed and writes the two MSIs and their checksums to `artifacts/windows/0.1.5`.
+Run the following on Windows with the .NET 8 SDK. The script installs the pinned WiX CLI into the project's temporary tools folder when needed and writes the two MSIs and their checksums to `artifacts/windows/0.2.0`.
 
 ```powershell
-.\packaging\windows\Build-Installers.ps1 -Version 0.1.5
+.\packaging\windows\Build-Installers.ps1 -Version 0.2.0
 ```
 
 For a GitHub beta, create a pre-release for the version and attach the two MSIs and `SHA256SUMS.txt`. Use the installation and Spotify setup sections above as the release description. The build script produces the release variant with text tiles and no bundled station artwork or Spotify credentials.

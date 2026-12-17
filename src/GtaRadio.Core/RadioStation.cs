@@ -6,6 +6,15 @@ public enum RadioStationKind
     Talk
 }
 
+public enum RadioListeningMode
+{
+    Vehicle,
+    Parked,
+    Portable,
+    Room,
+    Venue
+}
+
 public sealed record RadioTrack(string Artist, string Title);
 
 public sealed record RadioStation(

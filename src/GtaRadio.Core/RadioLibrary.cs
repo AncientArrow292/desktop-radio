@@ -34,6 +34,13 @@ public sealed class RadioLibrary
     public static IReadOnlyList<string> ShortcutKeys { get; } = Enumerable.Range(0, 10).Select(i => $"D{i}")
         .Concat(Enumerable.Range(1, 12).Select(i => $"F{i}")).ToArray();
     public bool HistoryEnabled => _data.HistoryEnabled;
+    public bool MusicMuted => _data.MusicMuted;
+    public bool ControllerEnabled => _data.ControllerEnabled;
+    public int LocalVolume => Math.Max(0, Math.Min(100, _data.LocalVolume ?? 80));
+    public RadioListeningMode ListeningMode => _data.ListeningMode;
+    public IReadOnlyList<string> Discoveries => _data.Discoveries ?? new List<string>();
+    public IReadOnlyList<string> LocalRecordings(string channel) =>
+        _data.Recordings?.FirstOrDefault(entry => entry.Channel == channel)?.Files ?? new List<string>();
     public IReadOnlyList<HeardTrack> History => _data.History!;
     public IReadOnlyList<RadioPreset> Presets => _data.Presets!;
     public IReadOnlyList<RadioStation> WithCustomStations(IReadOnlyList<RadioStation> stations) =>
@@ -46,6 +53,39 @@ public sealed class RadioLibrary
         _data.SeenSetup = true;
         Save();
         return true;
+    }
+
+    public void SetListeningOptions(RadioListeningMode mode, bool musicMuted, bool controllerEnabled, int localVolume)
+    {
+        var previous = (_data.ListeningMode, _data.MusicMuted, _data.ControllerEnabled, _data.LocalVolume);
+        (_data.ListeningMode, _data.MusicMuted, _data.ControllerEnabled, _data.LocalVolume) =
+            (mode, musicMuted, controllerEnabled, Math.Max(0, Math.Min(100, localVolume)));
+        try { Save(); }
+        catch
+        {
+            (_data.ListeningMode, _data.MusicMuted, _data.ControllerEnabled, _data.LocalVolume) = previous;
+            throw;
+        }
+    }
+
+    public void DiscoverStation(string id)
+    {
+        if (Discoveries.Contains(id)) return;
+        var previous = _data.Discoveries;
+        _data.Discoveries = Discoveries.Append(id).ToList();
+        try { Save(); }
+        catch { _data.Discoveries = previous; throw; }
+    }
+
+    public void SetLocalRecordings(string channel, IEnumerable<string> files)
+    {
+        var next = files.Where(path => !string.IsNullOrWhiteSpace(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Take(150).ToList();
+        var previous = _data.Recordings;
+        _data.Recordings = (previous ?? new List<RecordingCollection>()).Where(entry => entry.Channel != channel).ToList();
+        if (next.Count > 0) _data.Recordings.Add(new RecordingCollection { Channel = channel, Files = next });
+        try { Save(); }
+        catch { _data.Recordings = previous; throw; }
     }
 
     public void SetPreset(int slot, string? stationId, string key)
@@ -217,6 +257,19 @@ public sealed class RadioLibrary
         [DataMember] public List<StationFile>? Stations { get; set; } = new();
         [DataMember] public List<RadioPreset>? Presets { get; set; } = new();
         [DataMember] public List<HeardTrack>? History { get; set; } = new();
+        [DataMember] public bool MusicMuted { get; set; }
+        [DataMember] public bool ControllerEnabled { get; set; }
+        [DataMember] public int? LocalVolume { get; set; }
+        [DataMember] public RadioListeningMode ListeningMode { get; set; }
+        [DataMember] public List<string>? Discoveries { get; set; }
+        [DataMember] public List<RecordingCollection>? Recordings { get; set; }
+    }
+
+    [DataContract]
+    private sealed class RecordingCollection
+    {
+        [DataMember] public string Channel { get; set; } = "";
+        [DataMember] public List<string> Files { get; set; } = new();
     }
 
     [DataContract]

@@ -64,6 +64,7 @@ public partial class RadioOverlayWindow : Window
     }
 
     public bool IsSessionActive => _sessionActive;
+    internal bool IsRadioOn => _state.IsRadioOn;
     internal IReadOnlyList<RadioStation> Stations => _state.Stations;
     internal RadioStation SelectedStation => _state.SelectedStation;
 
@@ -87,6 +88,16 @@ public partial class RadioOverlayWindow : Window
         {
             RequestPlayback(isBrowsing: true);
         }
+    }
+
+    internal void TurnRadioOff()
+    {
+        if (_state.IsRadioOn) ToggleRadioFromShortcut();
+    }
+
+    internal void RefreshPlayback()
+    {
+        if (_state.IsRadioOn) RequestPlayback(startFresh: true);
     }
 
     public event EventHandler<RadioPlaybackRequestedEventArgs>? PlaybackRequested;

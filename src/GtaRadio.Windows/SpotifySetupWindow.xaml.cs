@@ -15,6 +15,7 @@ internal partial class SpotifySetupWindow : Window
     private readonly Action _clearHistory;
     private readonly CancellationTokenSource _dialogLifetime = new();
     private bool _busy;
+    internal Func<SpotifyDevice, CancellationToken, Task>? ChangePlaybackDeviceAsync { get; set; }
 
     public SpotifySetupWindow(Func<bool, Task<string?>> beforeConnectionChange, Action clearHistory)
     {
@@ -80,9 +81,14 @@ internal partial class SpotifySetupWindow : Window
         {
             await RunAsync("Switching playback device…", async () =>
             {
-                await _beforeConnectionChange(false);
-                _dialogLifetime.Token.ThrowIfCancellationRequested();
-                await SpotifyApiPlayback.SetDeviceAsync(device);
+                if (ChangePlaybackDeviceAsync is { } switchDevice)
+                    await switchDevice(device, _dialogLifetime.Token);
+                else
+                {
+                    await _beforeConnectionChange(false);
+                    _dialogLifetime.Token.ThrowIfCancellationRequested();
+                    await SpotifyApiPlayback.SetDeviceAsync(device);
+                }
                 return $"Playback device set to {SpotifyApiPlayback.PreferredDeviceName}.";
             });
         }

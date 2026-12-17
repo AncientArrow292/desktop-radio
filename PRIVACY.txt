@@ -20,6 +20,9 @@ https://www.spotify.com/account/apps/
 
 Station presets and custom station lists stay in local app storage. Exporting
 custom stations creates a file with station names, artist names, and song titles.
+Listening modes, discovered stations, local volume, and paths to recordings
+you add also stay on this device. Manage recording paths in Spoken radio and
+podcasts. Local recordings and their paths are excluded from station exports.
 Desktop Radio does not operate a server for account details or listening history.
 
 For privacy questions, contact the project maintainer through the Desktop Radio

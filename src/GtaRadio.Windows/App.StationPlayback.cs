@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net.Http;
 using System.Runtime.Serialization;
 using GtaRadio.Core;
@@ -13,61 +12,18 @@ public partial class App
     private CancellationTokenSource? _stationPlayback;
     private CancellationTokenSource? _stationWarmup;
     private readonly Dictionary<string, SpotifyTrack[]> _preparedStations = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, (SpotifyTrack[] Tracks, int PositionMs)> _stationBookmarks = new(StringComparer.Ordinal);
-    private StationProgress? _stationProgress;
+    private readonly RadioBroadcastClock _broadcast = new();
+    private SpotifyTrack[]? _playingQueue;
 
-    private async Task PauseForTuneAsync(bool rememberPlayback, bool allowTuningGap, CancellationToken cancellationToken)
+    private async Task PauseForTuneAsync(bool allowTuningGap, CancellationToken cancellationToken)
     {
-        var station = rememberPlayback ? _playingStation : null;
-        var previous = _stationProgress;
-        var device = _playbackDevice;
-        var pause = PauseRadioAsync();
-        using var sampling = station is not null && previous is not null && device is not null
-            ? new CancellationTokenSource()
-            : null;
-        var sample = sampling is null ? null : SampleStationProgressAsync(device!, previous!.Tracks, sampling.Token);
-        try
-        {
-            await pause;
-            var pausedAt = Stopwatch.GetTimestamp();
-            try
-            {
-                if (allowTuningGap)
-                {
-                    await Task.Delay(TuningDelay, cancellationToken);
-                }
-            }
-            finally
-            {
-                if (station is not null && previous is not null)
-                {
-                    // Prefer a fresh reading if it arrived during the pause or the existing tuning gap.
-                    var progress = sample?.Status == TaskStatus.RanToCompletion ? sample.Result ?? previous : previous;
-                    _stationBookmarks[station.Id] = progress.BookmarkAt(pausedAt);
-                }
-            }
-        }
-        finally
-        {
-            sampling?.Cancel();
-        }
+        await PauseRadioAsync();
+        if (allowTuningGap) await Task.Delay(TuningDelay, cancellationToken);
     }
 
-    private static async Task<StationProgress?> SampleStationProgressAsync(
-        string deviceId, SpotifyTrack[] tracks, CancellationToken cancellationToken)
+    private void LearnBroadcastDurations(SpotifyTrack[] tracks)
     {
-        try
-        {
-            var playback = await SpotifyApiPlayback.GetPlaybackAsync(cancellationToken).ConfigureAwait(false);
-            var index = Array.FindIndex(tracks, track => track.Uri == playback.TrackUri);
-            return playback.DeviceId == deviceId && playback.ProgressMs is int position && index >= 0
-                ? new StationProgress(tracks, index, position, Stopwatch.GetTimestamp(), playback.IsPlaying)
-                : null;
-        }
-        catch (Exception ex) when (ex is HttpRequestException or SerializationException or InvalidOperationException or OperationCanceledException)
-        {
-            return null;
-        }
+        foreach (var track in tracks) _broadcast.LearnDuration(track.CatalogTrack, track.DurationMs);
     }
 
     private async Task WarmNearbyStationsAsync(RadioStation station, CancellationTokenSource warmup)
@@ -92,13 +48,13 @@ public partial class App
                     foreach (var offset in new[] { 1, -1 })
                     {
                         var neighbor = stations[(index + offset + stations.Count) % stations.Count];
-                        if (neighbor.TrackList.Count == 0 || _preparedStations.ContainsKey(neighbor.Id) || _stationBookmarks.ContainsKey(neighbor.Id))
-                        {
-                            continue;
-                        }
+                        if (neighbor.TrackList.Count == 0) continue;
+                        var (airing, _) = _broadcast.GetCurrent(neighbor, DateTimeOffset.UtcNow);
+                        if (_preparedStations.TryGetValue(neighbor.Id, out var cached) && cached[0].CatalogTrack == airing) continue;
 
-                        var tracks = await SpotifyApiPlayback.PrepareNextBatchAsync(neighbor, null, warmup.Token);
+                        var tracks = await SpotifyApiPlayback.PrepareNextBatchAsync(neighbor, null, warmup.Token, airing);
                         warmup.Token.ThrowIfCancellationRequested();
+                        LearnBroadcastDurations(tracks);
                         _preparedStations[neighbor.Id] = tracks;
                     }
 
@@ -161,11 +117,6 @@ public partial class App
                         if (connectionWasLost && playbackRequest == _playbackRequest && _pendingStart is null && _retryTimer is null
                             && ShouldResumeAfterConnectionLoss(playback.DeviceId, current is not null, playback.IsPlaying))
                         {
-                            if (current is not null && playback.ProgressMs is int stoppedAt)
-                                _stationBookmarks[station.Id] = (tracks.Skip(index).ToArray(), stoppedAt);
-                            else if (_stationProgress is { } progress)
-                                _stationBookmarks[station.Id] = progress.LastKnownBookmark();
-
                             ClearPlayback();
                             _lastPlaybackDevice = null;
                             _overlay?.ShowPlayback(station, null, ReconnectingStatus);
@@ -200,9 +151,9 @@ public partial class App
                             continue;
                         }
 
-                        if (current is not null && playback.ProgressMs is int observedPosition)
+                        if (current is not null && playback.IsPlaying && playback.ProgressMs is int observedPosition)
                         {
-                            _stationProgress = new StationProgress(tracks, index, observedPosition, Stopwatch.GetTimestamp(), playback.IsPlaying);
+                            _broadcast.Observe(station, current.CatalogTrack, observedPosition, now);
                         }
 
                         pollDelay = TimeSpan.FromMilliseconds(boundary.Observe(current, tracks, playback.ProgressMs, playback.IsPlaying, now));
@@ -218,6 +169,7 @@ public partial class App
                             if (current == last && nextBatch is null)
                             {
                                 nextBatch = await SpotifyApiPlayback.PrepareNextBatchAsync(station, last, cancellationToken);
+                                LearnBroadcastDurations(nextBatch);
                             }
                         }
                         else if (playback.DeviceId is null && !showRecovery)
@@ -303,7 +255,9 @@ public partial class App
         try
         {
             await SpotifyApiPlayback.PlayNextBatchAsync(deviceId, tracks, cancellationToken);
-            _stationProgress = new StationProgress(tracks, 0, 0, Stopwatch.GetTimestamp(), isPlaying: true);
+            _playingQueue = tracks;
+            LearnBroadcastDurations(tracks);
+            _broadcast.Observe(station, tracks[0].CatalogTrack, 0, DateTimeOffset.UtcNow);
             UpdateStationTrack(station, tracks[0]);
             _trayHost?.SetPlaybackStatus($"Radio on · {station.DisplayName}");
         }
@@ -329,32 +283,4 @@ public partial class App
         }
     }
 
-    private sealed class StationProgress
-    {
-        private readonly int _trackIndex;
-        private readonly int _positionMs;
-        private readonly long _sampledAt;
-        private readonly bool _isPlaying;
-
-        public StationProgress(SpotifyTrack[] tracks, int trackIndex, int positionMs, long sampledAt, bool isPlaying)
-        {
-            Tracks = tracks;
-            _trackIndex = trackIndex;
-            _positionMs = positionMs;
-            _sampledAt = sampledAt;
-            _isPlaying = isPlaying;
-        }
-
-        public SpotifyTrack[] Tracks { get; }
-
-        public (SpotifyTrack[] Tracks, int PositionMs) LastKnownBookmark() => BookmarkAt(_sampledAt);
-
-        public (SpotifyTrack[] Tracks, int PositionMs) BookmarkAt(long pausedAt)
-        {
-            var elapsed = _isPlaying ? Math.Max(0, pausedAt - _sampledAt) * 1000 / Stopwatch.Frequency : 0;
-            var position = Math.Max(0, Math.Min(Tracks[_trackIndex].DurationMs - 1, _positionMs + elapsed));
-            var remaining = _trackIndex == 0 ? Tracks : Tracks.Skip(_trackIndex).ToArray();
-            return (remaining, (int)position);
-        }
-    }
 }
